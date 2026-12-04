@@ -82,7 +82,8 @@ a{color:var(--accent)}
   <div class="tbl"><table id="movers"></table></div>
   <p class="note" id="moversNote"></p>
 
-  <h2>Live sector themes <small id="themeSub">3 or more F&amp;O names from one industry in NSE's live top-20 movers</small></h2>
+  <h2>Live top movers &amp; sector themes <small id="themeSub">NSE live F&amp;O top gainers/losers with OI change, plus 3+ stock sector clusters</small></h2>
+  <div class="grid" id="liveMovers" style="margin-bottom:12px"></div>
   <div class="grid" id="themes"></div>
 
   <h2 id="likelyHead">Likely big movers next session <small>chance of finishing among the top-10 F&amp;O gainers or losers (base rate about 9%)</small></h2>
@@ -114,6 +115,9 @@ a{color:var(--accent)}
 
   <h2>Excluded &amp; pruned</h2>
   <div class="panel" id="excl"></div>
+
+  <h2>Live logs <small><a href="/api/logs?text=1" target="_blank" rel="noopener">/api/logs?text=1</a> · <a href="/api/logs" target="_blank" rel="noopener">JSON</a></small></h2>
+  <details id="logBox"><summary>Show live server &amp; job logs</summary><pre id="logs" style="margin:8px 0 0;padding:12px;background:var(--panel);border:1px solid var(--line);border-radius:10px;max-height:320px;overflow:auto;font-size:12px"></pre></details>
 
   <h2>Method</h2>
   <div class="panel note" id="method">
@@ -157,9 +161,10 @@ function render() {
     + (d.llm ? (d.llm_usage ? ` · LLM: ${d.llm_usage.calls} calls, ${(d.llm_usage.prompt_tokens + d.llm_usage.completion_tokens).toLocaleString("en-IN")} tokens, ${d.llm_usage.cached} from cache` : "") : " · LLM off (rule-based summaries)");
 
   const S = d.signals || [];
-  $("#signals").innerHTML = S.length ? `<tr><th>Signal</th><th>Stock</th><th class="num">CMP</th><th class="num">Entry</th><th class="num">Target</th><th class="num">Stop-loss</th><th>Trigger</th><th>Why</th></tr>` +
-    S.map(s => `<tr><td>${sig(s.signal)}</td><td><b>${esc(s.name)}</b><div class="note">${esc(s.sym)}</div></td>
+  $("#signals").innerHTML = S.length ? `<tr><th>Signal</th><th>Stock</th><th class="num">CMP</th><th class="num">Entry</th><th class="num">Target</th><th class="num">Stop-loss</th><th>Hold</th><th>Trigger</th><th>Why</th></tr>` +
+    S.map(s => `<tr><td>${sig(s.signal)}</td><td><b>${esc(s.name)}</b><div class="note">${esc(s.sym)}${s.oi_chg != null ? ` · OI ${pct(s.oi_chg,0)}` : ""}</div></td>
       <td class="num">${inr(s.cmp)}</td><td class="num">${inr(s.entry)}</td><td class="num">${inr(s.target)}</td><td class="num">${inr(s.stop)}</td>
+      <td>${s.horizon === 1 ? "1d (intraday)" : `${s.horizon || 3}d / tgt`}</td>
       <td class="wrap">${esc(s.trigger)}${s.reaction ? `<div class="note">${esc(s.reaction)}</div>` : ""}</td>
       <td class="wrap">${esc(s.why)}${s.source ? ` <a href="${esc(s.source)}" target="_blank" rel="noopener">filing</a>` : ""}</td></tr>`).join("")
     : `<tr><td class="empty">No signals today.</td></tr>`;
@@ -171,14 +176,20 @@ function render() {
       <td class="wrap">${esc(m.status)}</td><td class="num">${pct(m.stage==="fresh" ? m.live_chg : m.r1)}</td>
       <td class="wrap">${esc(m.facts)}</td></tr>`).join("")
     : `<tr><td class="empty">No F&amp;O results in the last 8 days.</td></tr>`;
-  $("#moversNote").textContent = "Lean is right about 55-60% of the time before the open. Press Refresh after 9:20 AM: a move of 3% or more confirms the direction and upgrades WATCH to BUY or SELL.";
+  $("#moversNote").textContent = "Lean is right about 55-60% of the time before the open. On the 09:30 run or Refresh, +2% up (or -3% down) confirms the direction.";
+
+  const LM = d.live_movers;
+  $("#liveMovers").innerHTML = LM ? [
+    `<div class="card"><h3>⬆ Top Live Gainers</h3><span class="chip">${esc(LM.time||"")}</span><ul>${(LM.gainers||[]).map(m => `<li><b>${esc(m.sym)}</b> ${pct(m.chg)}${m.oi_chg != null ? ` · OI ${pct(m.oi_chg,0)}` : ""}${m.news ? `<div class="note">${esc(m.news)}</div>` : ""}</li>`).join("")}</ul></div>`,
+    `<div class="card"><h3>⬇ Top Live Losers</h3><span class="chip">${esc(LM.time||"")}</span><ul>${(LM.losers||[]).map(m => `<li><b>${esc(m.sym)}</b> ${pct(m.chg)}${m.oi_chg != null ? ` · OI ${pct(m.oi_chg,0)}` : ""}${m.news ? `<div class="note">${esc(m.news)}</div>` : ""}</li>`).join("")}</ul></div>`
+  ].join("") : "";
 
   const TH = d.themes || [];
   $("#themes").innerHTML = TH.length ? TH.map(t => `<div class="card"><h3>${t.side==="up"?"⬆":"⬇"} ${esc(t.industry)}</h3>
       <span class="chip">${esc(t.time)}</span>
       <ul>${t.movers.map(m => `<li>${esc(m.name)} ${pct(m.chg)}</li>`).join("")}</ul>
       ${t.others.length ? `<div class="note">Other F&amp;O names in this industry: ${esc(t.others.join(", "))}</div>` : ""}</div>`).join("")
-    : `<div class="empty">No sector cluster right now (shows only during market hours, on Refresh or the 09:20 run).</div>`;
+    : `<div class="empty">No sector cluster right now (shows only during market hours, on Refresh or the 09:30 / 14:00 runs).</div>`;
 
   const LK = d.likely || [];
   if (LK.length && LK[0].for_session) {
@@ -264,18 +275,30 @@ function render() {
     ((d.notes||[]).length ? `<details><summary>Data notes (${d.notes.length})</summary><ul>${d.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></details>` : "");
 }
 
+async function loadLogs() {
+  try {
+    const r = await (await fetch("/api/logs")).json();
+    const el = $("#logs");
+    el.textContent = (r.logs || []).join("\n") || "No logs yet.";
+    el.scrollTop = el.scrollHeight;
+  } catch (e) {}
+}
+
 async function poll() {
   try {
     const s = await (await fetch("/api/status")).json();
     $("#refresh").disabled = s.running;
     $("#status").innerHTML = s.running ? `Refreshing: ${esc(s.message)}`
       : s.error ? `<span class="err">${esc(s.error)}</span>`
-      : `${s.telegram ? `Telegram: ${esc(s.telegram)} · ` : ""}Auto refresh + Telegram ${esc(s.next_auto || "08:30 IST")}`;
+      : `${s.telegram ? `Telegram: ${esc(s.telegram)} · ` : ""}Auto refresh + Telegram ${esc(s.next_auto || "08:45 IST")}`;
+    if ($("#logBox").open) loadLogs();
     if (!s.running && poll.wasRunning) load();
     poll.wasRunning = s.running;
     if (s.running) setTimeout(poll, 2000);
   } catch (e) { $("#status").textContent = "server not reachable"; }
 }
+
+$("#logBox").ontoggle = () => { if ($("#logBox").open) loadLogs(); };
 
 $("#refresh").onclick = async () => {
   $("#refresh").disabled = true;

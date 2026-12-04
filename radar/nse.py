@@ -6,6 +6,8 @@ import csv
 import hashlib
 import io
 import json
+import os
+import random
 import re
 import threading
 import time
@@ -13,6 +15,11 @@ import datetime as dt
 from pathlib import Path
 
 import requests
+
+try:
+    from upstox import Upstox
+except ImportError:
+    from radar.upstox import Upstox
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
@@ -33,8 +40,36 @@ def parse_date(s, fmts=("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%d-%b-%Y", "%d-%
     return None
 
 
+def _parse_proxy(line):
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    if "://" in line:
+        return line
+    parts = line.split(":")
+    if len(parts) == 4:
+        ip, port, user, pwd = parts
+        return f"http://{user}:{pwd}@{ip}:{port}"
+    if len(parts) == 2:
+        return f"http://{line}"
+    return None
+
+
+def _load_proxies(cache_dir):
+    path_str = os.getenv("PROXY_FILE")
+    p = Path(path_str) if path_str else Path(cache_dir).parent / "proxies.txt"
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        px = _parse_proxy(line)
+        if px:
+            out.append(px)
+    return out
+
+
 class NSE:
-    def __init__(self, cache_dir: Path, min_gap=0.35):
+    def __init__(self, cache_dir: Path, min_gap=0.85, proxies=None):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.min_gap = min_gap
@@ -48,8 +83,45 @@ class NSE:
             "Referer": BASE + "/",
         })
         self.requests_made = 0
+        self._cookies_warmed = False
+        self._403_streak = 0
+        self._proxies = list(proxies) if proxies is not None else _load_proxies(self.cache_dir)
+        self._proxy_idx = 0
+        self._apply_proxy()
+        u = Upstox(self.cache_dir)
+        self.upstox = u if u.enabled() else None
+
+    def _apply_proxy(self):
+        if self._proxies and self._proxy_idx < len(self._proxies):
+            px = self._proxies[self._proxy_idx]
+            self.s.trust_env = False
+            self.s.proxies = {"http": px, "https": px}
+        else:
+            self.s.proxies = {}
+
+    def _rotate_proxy(self):
+        if not self._proxies or self._proxy_idx >= len(self._proxies):
+            return False
+        self._proxy_idx += 1
+        self.s.cookies.clear()
+        self._cookies_warmed = False
+        self._apply_proxy()
+        return True
 
     # ---------- low level ----------
+    def _warm_cookies(self, force=False):
+        if self._cookies_warmed and not force:
+            return
+        self._cookies_warmed = True
+        try:
+            self.s.get(
+                BASE + "/",
+                headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                timeout=15,
+            )
+        except requests.RequestException:
+            pass
+
     def _cache_path(self, key):
         return self.cache_dir / (hashlib.sha1(key.encode()).hexdigest() + ".json")
 
@@ -71,43 +143,90 @@ class NSE:
         tmp.write_text(json.dumps({"t": time.time(), "v": value}))
         tmp.replace(p)
 
-    def _fetch(self, url, as_json=True, timeout=40):
+    def _fetch(self, url, as_json=True, timeout=20):
+        is_nse_api = url.startswith(BASE + "/api/")
+        if is_nse_api:
+            if self._403_streak >= 3:
+                raise RuntimeError(f"NSE fetch aborted (HTTP 403 circuit-breaker): {url}")
+            self._warm_cookies()
         err = None
-        for attempt in range(4):
+        max_attempts = max(4, len(self._proxies) + 2)
+        for attempt in range(max_attempts):
             with self._lock:
+                wait = self.min_gap + (random.uniform(0.0, 0.35) if self.min_gap > 0 else 0.0)
                 gap = time.time() - self._last
-                if gap < self.min_gap:
-                    time.sleep(self.min_gap - gap)
+                if gap < wait:
+                    time.sleep(wait - gap)
                 self._last = time.time()
             try:
                 r = self.s.get(url, timeout=timeout)
                 self.requests_made += 1
                 if r.status_code == 200:
+                    if is_nse_api:
+                        self._403_streak = 0
                     return r.json() if as_json else r.content
                 err = f"HTTP {r.status_code}"
-                if r.status_code in (401, 403, 429, 503):
-                    time.sleep(2 + attempt * 3)
+                if r.status_code in (401, 403):
+                    if self._rotate_proxy():
+                        if is_nse_api:
+                            self._warm_cookies(force=True)
+                        continue
+                    if attempt == 0 and is_nse_api:
+                        self._warm_cookies(force=True)
+                        time.sleep(1.0)
+                        continue
+                    if is_nse_api:
+                        self._403_streak += 1
+                    break
+                if r.status_code in (429, 503):
+                    if self._rotate_proxy():
+                        continue
+                    time.sleep(5 + attempt * 5)
                     continue
                 if r.status_code == 404:
                     break
+            except requests.exceptions.ProxyError as e:
+                err = str(e)
+                if self._rotate_proxy():
+                    continue
+                if self.s.trust_env:
+                    self.s.trust_env = False
+                    continue
+                time.sleep(1 + attempt * 2)
             except (requests.RequestException, ValueError) as e:
                 err = str(e)
+                if self._rotate_proxy():
+                    continue
                 time.sleep(1 + attempt * 2)
         raise RuntimeError(f"NSE fetch failed ({err}): {url}")
 
-    def get_json(self, url, ttl):
+    def get_json(self, url, ttl, allow_stale=True):
         v = self._cache_get(url, ttl)
         if v is not None:
             return v
-        v = self._fetch(url, as_json=True)
+        try:
+            v = self._fetch(url, as_json=True)
+        except RuntimeError:
+            if allow_stale:
+                stale = self._cache_get(url, FOREVER)
+                if stale is not None:
+                    return stale
+            raise
         self._cache_put(url, v)
         return v
 
-    def get_text(self, url, ttl):
+    def get_text(self, url, ttl, allow_stale=True):
         v = self._cache_get(url, ttl)
         if v is not None:
             return v
-        v = self._fetch(url, as_json=False).decode("utf-8", "replace")
+        try:
+            v = self._fetch(url, as_json=False).decode("utf-8", "replace")
+        except RuntimeError:
+            if allow_stale:
+                stale = self._cache_get(url, FOREVER)
+                if stale is not None:
+                    return stale
+            raise
         self._cache_put(url, v)
         return v
 
@@ -119,9 +238,11 @@ class NSE:
             if len(row) < 2:
                 continue
             name, sym = row[0].strip(), row[1].strip()
-            if not sym or sym == "SYMBOL" or sym in INDEX_UNDERLYINGS or name.upper().startswith("NIFTY"):
+            if not sym or sym.upper() == "SYMBOL" or sym in INDEX_UNDERLYINGS or name.upper().startswith("NIFTY"):
                 continue
             out[sym] = name
+        if self.upstox:
+            self.upstox.set_universe(out.keys())
         return out
 
     def industries(self):
@@ -130,8 +251,12 @@ class NSE:
             try:
                 v = self._cache_get("niftyindices:" + lst, 7 * 86400)
                 if v is None:
-                    r = requests.get("https://niftyindices.com/IndexConstituent/" + lst,
-                                     headers={"User-Agent": UA}, timeout=30)
+                    url = "https://niftyindices.com/IndexConstituent/" + lst
+                    try:
+                        r = requests.get(url, headers={"User-Agent": UA}, timeout=30)
+                    except requests.exceptions.ProxyError:
+                        r = requests.get(url, headers={"User-Agent": UA}, timeout=30,
+                                         proxies={"http": None, "https": None})
                     r.raise_for_status()
                     v = r.text
                     self._cache_put("niftyindices:" + lst, v)
@@ -247,13 +372,20 @@ class NSE:
         url = (BASE + "/api/historicalOR/generateSecurityWiseHistoricalData"
                f"?from={start:%d-%m-%Y}&to={end:%d-%m-%Y}&symbol={requests.utils.quote(symbol)}"
                "&type=priceVolumeDeliverable&series=ALL")
-        ttl = FOREVER if end < today - dt.timedelta(days=3) else 4 * 3600
+        ttl = FOREVER if end < today - dt.timedelta(days=3) else 16 * 3600
         data = self.get_json(url, ttl)
         return data.get("data", []) if isinstance(data, dict) else []
 
     def history(self, symbol, start: dt.date, end: dt.date = None):
-        """Daily bars, oldest first. Blocks are aligned to 2-month calendar windows so they cache."""
+        """Daily bars, oldest first. Uses Upstox when configured, else NSE 2-month cached blocks."""
         end = end or dt.date.today()
+        if self.upstox:
+            try:
+                bars = self.upstox.history(symbol, start, end)
+                if bars:
+                    return bars
+            except Exception:
+                pass
         bars = {}
         y, m = start.year, start.month - ((start.month - 1) % 2)
         while True:
@@ -282,10 +414,17 @@ class NSE:
 
 
 def _live_quote(self, symbol, ttl=60):
-    """Live/last quote from NSE's NextApi (works when quote-equity is blocked)."""
+    """Live/last quote from Upstox (bulk-cached) when enabled, else NSE NextApi."""
+    if self.upstox:
+        try:
+            q = self.upstox.live_quote(symbol, ttl=ttl)
+            if q:
+                return q
+        except Exception:
+            pass
     url = ("https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolData"
            "&marketType=N&series=EQ&symbol=" + requests.utils.quote(symbol))
-    j = self.get_json(url, ttl)
+    j = self.get_json(url, ttl, allow_stale=False)
     try:
         e = j["equityResponse"][0]
     except (KeyError, IndexError, TypeError):
@@ -331,10 +470,24 @@ def _fo_oi(self, d_iso):
 
 
 def _fo_movers(self, ttl=120):
-    """Live top-20 F&O gainers and losers from NSE (market hours)."""
+    """Live top-20 F&O gainers and losers (Upstox bulk quotes when enabled, else NSE)."""
+    if self.upstox:
+        try:
+            quotes = self.upstox.bulk_quotes(ttl=ttl)
+            valid = [(s, q) for s, q in quotes.items() if q.get("chg") is not None and q.get("last")]
+            if valid:
+                valid.sort(key=lambda kv: kv[1]["chg"], reverse=True)
+                ts = max((q.get("time") or "" for _, q in valid), default="")
+                return {
+                    "gainers": [{"sym": s, "chg": q["chg"], "ltp": q["last"]} for s, q in valid[:20]],
+                    "losers": [{"sym": s, "chg": q["chg"], "ltp": q["last"]} for s, q in reversed(valid[-20:])],
+                    "time": ts,
+                }
+        except Exception:
+            pass
     out = {}
     for k, idx in (("gainers", "gainers"), ("losers", "loosers")):
-        j = self.get_json(f"https://www.nseindia.com/api/live-analysis-variations?index={idx}", ttl)
+        j = self.get_json(f"https://www.nseindia.com/api/live-analysis-variations?index={idx}", ttl, allow_stale=False)
         blk = (j or {}).get("FOSec", {})
         out[k] = [{"sym": r["symbol"], "chg": r["perChange"] / 100, "ltp": r["ltp"]} for r in blk.get("data", [])]
         out["time"] = blk.get("timestamp")
@@ -343,3 +496,121 @@ def _fo_movers(self, ttl=120):
 
 NSE.fo_oi = _fo_oi
 NSE.fo_movers = _fo_movers
+
+
+def _latest_eod_oi(self, before_date=None):
+    ref = before_date or dt.date.today()
+    for back in range(1, 7):
+        d_iso = (ref - dt.timedelta(days=back)).isoformat()
+        oi = self.fo_oi(d_iso)
+        if oi:
+            return d_iso, oi
+    return None, {}
+
+
+def _live_oi_spurts(self, ttl=120):
+    """Live F&O underlying OI spurts during market hours (Upstox live FUT OI vs EOD bhavcopy, else NSE)."""
+    if self.upstox:
+        try:
+            live_fut = self.upstox.bulk_futures_oi(ttl=ttl)
+            _, prev_oi_map = _latest_eod_oi(self)
+            quotes = self.upstox.bulk_quotes(ttl=ttl)
+            if live_fut and prev_oi_map:
+                by_sym = {}
+                ts = max((v.get("time") or "" for v in live_fut.values()), default="")
+                for sym, fv in live_fut.items():
+                    prev_vals = prev_oi_map.get(sym)
+                    if not prev_vals or prev_vals[0] <= 0:
+                        continue
+                    prev_oi = prev_vals[0]
+                    oi = fv["oi"]
+                    chg = oi - prev_oi
+                    doi = chg / prev_oi
+                    if abs(doi) > 0.75:
+                        continue  # skip corporate-action lot doubling artifacts
+                    by_sym[sym] = {
+                        "oi": oi, "chg": chg, "doi": doi,
+                        "ltp": (quotes.get(sym) or {}).get("last"), "time": fv.get("time") or ts,
+                    }
+                return {"time": ts, "date": ts[:11], "data": by_sym}
+        except Exception:
+            pass
+    j = self.get_json("https://www.nseindia.com/api/live-analysis-oi-spurts-underlyings", ttl, allow_stale=False)
+    if not isinstance(j, dict):
+        return {}
+    by_sym = {}
+    for r in j.get("data", []):
+        sym = r.get("symbol")
+        if not sym:
+            continue
+        prev = r.get("prevOI") or 0
+        chg = r.get("changeInOI") or 0
+        doi = (chg / prev) if prev > 0 else ((r.get("avgInOI") or 0) / 100.0)
+        by_sym[sym] = {"oi": r.get("latestOI") or 0, "chg": chg, "doi": doi,
+                       "ltp": r.get("underlyingValue"), "time": j.get("timestamp")}
+    return {"time": j.get("timestamp"), "date": j.get("currTradingDate"), "data": by_sym}
+
+
+def _live_futures_oi(self, symbol, ttl=120):
+    """Live stock futures (FUTSTK) total OI, change in OI, and fractional change for one symbol."""
+    if self.upstox:
+        try:
+            sp = _live_oi_spurts(self, ttl=ttl)
+            row = (sp or {}).get("data", {}).get(symbol)
+            if row:
+                return {"oi": row["oi"], "chg": row["chg"], "doi": row["doi"], "time": row["time"]}
+        except Exception:
+            pass
+    url = ("https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+           "?functionName=getSymbolDerivativesData&symbol=" + requests.utils.quote(symbol))
+    j = self.get_json(url, ttl, allow_stale=False)
+    futs = [x for x in (j or {}).get("data", []) if x.get("instrumentType") == "FUTSTK"]
+    if not futs:
+        return None
+    oi = sum(float(x.get("openInterest") or 0) for x in futs)
+    chg = sum(float(x.get("changeinOpenInterest") or 0) for x in futs)
+    prev = oi - chg
+    doi = (chg / prev) if prev > 0 else None
+    return {"oi": oi, "chg": chg, "doi": doi, "time": j.get("timestamp")}
+
+
+NSE.live_oi_spurts = _live_oi_spurts
+NSE.live_futures_oi = _live_futures_oi
+
+
+def _news_10d(self, company_name, limit=6, ttl=3 * 3600):
+    """Last 10 days of public news & brokerage ratings via Google News RSS (cached)."""
+    import xml.etree.ElementTree as ET
+
+    short = (company_name or "").split(" Ltd")[0].split(" Limited")[0].strip()
+    if not short:
+        return []
+    key = f"gnews10d:{short}"
+    v = self._cache_get(key, ttl)
+    if v is not None:
+        return v
+    q = (
+        f'"{short}" (rating OR target OR buy OR sell OR HSBC OR Motilal OR Jefferies '
+        f'OR Nomura OR CLSA OR deal OR order OR arbitration OR SEBI) when:10d'
+    )
+    url = f"https://news.google.com/rss/search?q={requests.utils.quote(q)}&hl=en-IN&gl=IN&ceid=IN:en"
+    out = []
+    try:
+        try:
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=15)
+        except requests.exceptions.ProxyError:
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=15, proxies={"http": None, "https": None})
+        r.raise_for_status()
+        root = ET.fromstring(r.content)
+        for item in root.findall("./channel/item")[:limit]:
+            pub = (item.findtext("pubDate") or "")[:16].strip()
+            title = (item.findtext("title") or "").strip()
+            if title:
+                out.append(f"{pub}: {title}" if pub else title)
+    except Exception:
+        return []
+    self._cache_put(key, out)
+    return out
+
+
+NSE.news_10d = _news_10d

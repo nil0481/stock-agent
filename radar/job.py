@@ -13,6 +13,11 @@ from dotenv import load_dotenv
 
 load_dotenv(ROOT / ".env")
 
+for _pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    _pv = os.environ.get(_pk, "")
+    if any(h in _pv.lower() for h in ("127.0.0.1:9", "localhost:9", "[::1]:9")):
+        os.environ.pop(_pk, None)
+
 import analysis as A
 import llm
 import movers
@@ -122,8 +127,15 @@ class Job:
         fo = self.n.fo_symbols()
         ind = self.n.industries()
         self.ind_of = {s: ind.get(s, {}).get("industry", "Other") for s in fo}
+        recent_bm_syms = set()
+        for m in self.n.board_meetings():
+            sym, d = m.get("symbol"), parse_date(m.get("date"))
+            text = ((m.get("purpose") or "") + " " + (m.get("desc") or "")).lower()
+            if sym and d and ("financial result" in text or "results" in text):
+                if self.today - dt.timedelta(days=4) <= d.date() <= self.today + dt.timedelta(days=1):
+                    recent_bm_syms.add(sym)
         hist_start = self.today - dt.timedelta(days=150)
-        ann_start = self.today - dt.timedelta(days=120)
+        ann_start = (self.today.replace(day=1) - dt.timedelta(days=120)).replace(day=1)
         stocks = {}
         syms = sorted(fo)
         if os.getenv("RADAR_ONLY"):
@@ -132,16 +144,30 @@ class Job:
             if i % 10 == 0:
                 self.progress(f"Fetching exchange data {i}/{len(syms)} ({s})")
             try:
-                fil = self.n.filings(s)
                 bars = self.n.history(s, hist_start)
-                anns = self.n.announcements(ann_start, self.today, symbol=s, ttl=6 * 3600)
             except RuntimeError as e:
-                self.notes.append(f"{s}: data fetch failed ({e.__class__.__name__})")
+                self.notes.append(f"{s}: price history failed ({e.__class__.__name__})")
+                if not self.n.upstox and self.n._403_streak >= 3:
+                    self.notes.append("NSE API blocked (HTTP 403 circuit-breaker)")
+                    break
                 continue
+            try:
+                fil_ttl = 1800 if s in recent_bm_syms else 7 * 86400
+                fil = self.n.filings(s, ttl=fil_ttl)
+            except RuntimeError:
+                fil = []
+            try:
+                anns = self.n.announcements(ann_start, self.today, symbol=s, ttl=12 * 3600)
+            except RuntimeError:
+                anns = []
             q = self.quarters_with_numbers(fil, 6)
             name = (ind.get(s, {}).get("name") or (fil[0]["name"] if fil else None) or fo[s]).strip()
             stocks[s] = {"sym": s, "name": name, "filings": q, "bars": bars, "anns": anns,
                          "events": self.events_for(anns)}
+        if self.n._403_streak >= 3:
+            self.notes.append("NSE web API blocked (HTTP 403); used Upstox + nsearchives + cached filings")
+        if not stocks and self.n._403_streak >= 3:
+            raise RuntimeError("NSE API blocked with HTTP 403 (wait for cooldown and retry)")
         self.stocks = stocks
         self._ret_cache = {}
 
@@ -157,7 +183,21 @@ class Job:
         self.progress("Case studies")
         cases = self.case_studies()
 
-        signals = [dict(x, kind="pre-results") for x in radar.pop("signals")] + mv_signals + ev_signals
+        slot = os.getenv("RADAR_SLOT") or slot_for(self.now.time())
+        slot_signals = []
+        if slot == "open":
+            self.progress("Checking market-open & OI confirmations")
+            slot_signals = movers.open_signals(self)
+        elif slot == "btst":
+            self.progress("Checking 3 PM BTST & OI buildup setups")
+            slot_signals = movers.btst_signals(self)
+
+        signals = (
+            [dict(x, kind="pre-results", horizon=movers.HORIZON["pre-results"]) for x in radar.pop("signals")]
+            + mv_signals
+            + ev_signals
+            + slot_signals
+        )
         self.progress("Live prices for signals")
         stamp = self.now.strftime("%d-%b-%Y")
         for sg in signals:
@@ -175,19 +215,39 @@ class Job:
         kept = []
         for sg in signals:
             mv = sg.get("today")
-            against = mv is not None and sg.get("kind") in ("news", "follow-through") and \
-                ((mv <= -0.02 and "BUY" in sg["signal"]) or (mv >= 0.02 and "SELL" in sg["signal"]))
+            is_up = "BUY" in sg["signal"] or sg["signal"] == "WATCH UP"
+            is_dn = "SELL" in sg["signal"] or sg["signal"] == "WATCH DOWN"
+            against = mv is not None and sg.get("kind") in ("news", "open-long", "open-short") and \
+                ((mv <= -0.02 and is_up) or (mv >= 0.02 and is_dn))
             if against:
                 self.filtered_events = getattr(self, "filtered_events", []) + [
                     f"{sg['name']}: {sg['signal']} withdrawn, stock {A.pct(mv, 1)} today against the signal"]
-            else:
-                kept.append(sg)
-        signals = kept
+                continue
+            if slot == "open" and sg["signal"] == "WATCH UP" and sg.get("kind") == "news" and mv is not None and mv >= 0.015:
+                sg["signal"] = "BUY"
+                sg["kind"] = "open-long"
+                sg["horizon"] = movers.HORIZON["open-long"]
+                sg["event_kind"] = "News + open confirmation"
+                sg["why"] = f"{sg['why']} Confirmed up {A.pct(mv, 1)} after open."
+            sg.setdefault("horizon", movers.HORIZON.get(sg.get("kind"), 3))
+            kept.append(sg)
+        by_sym = {}
+        rank = {"STRONG BUY": 0, "STRONG SELL": 0, "BUY": 1, "SELL": 1, "BUY (RISKY)": 2, "WATCH UP": 3, "WATCH DOWN": 3}
+        for sg in kept:
+            if sg.get("kind") in ("open-long", "open-short", "btst-buy", "btst-sell"):
+                heads = self.n.news_10d(sg["name"], limit=2)
+                if heads:
+                    sg["why"] = f"{sg['why']} | News: {heads[0]}"
+            cur = by_sym.get(sg["sym"])
+            if cur is None or rank.get(sg["signal"], 9) < rank.get(cur["signal"], 9):
+                by_sym[sg["sym"]] = sg
+        signals = list(by_sym.values())
         self.progress("Updating signal tracker")
         tracker, track_summary = movers.track(self, signals)
         self.progress("Likely big movers and live sector themes")
         likely = movers.likely(self)
         themes = movers.themes(self, self.ind_of)
+        live_movers = movers.live_movers_oi(self) if dt.time(9, 15) <= self.now.time() <= dt.time(15, 35) else None
         playbook = None
         if (DATA / "study.json").exists():
             st_ = json.loads((DATA / "study.json").read_text())
@@ -197,11 +257,13 @@ class Job:
         prev = json.loads(OUT.read_text()) if OUT.exists() else None
         result = {
             "generated_at": self.now.strftime("%Y-%m-%d %H:%M IST"),
+            "slot": slot,
             "as_of_close": max((b["d"] for st_ in stocks.values() for b in st_["bars"][-1:]), default=None),
             "universe": len(fo), "loaded": len(stocks),
             **radar,
             "signals": signals,
             "movers": board,
+            "live_movers": live_movers,
             "likely": likely, "themes": themes,
             "tracker": tracker, "track_summary": track_summary,
             "playbook": playbook,
@@ -212,14 +274,14 @@ class Job:
             "llm": llm.enabled(),
             "llm_usage": dict(llm.STATS),
             "runtime_sec": round(time.time() - t0),
-            "requests": self.n.requests_made,
+            "requests": self.n.requests_made + (self.n.upstox.requests_made if self.n.upstox else 0),
         }
         result["changes"] = diff(prev, result)
         OUT.parent.mkdir(parents=True, exist_ok=True)
         tmp = OUT.with_suffix(".tmp")
         tmp.write_text(json.dumps(result, default=str, indent=1))
         tmp.replace(OUT)
-        self.progress(f"Done in {result['runtime_sec']}s ({self.n.requests_made} exchange requests)")
+        self.progress(f"Done in {result['runtime_sec']}s ({result['requests']} requests)")
         return result
 
     def rets_at(self, date_iso):
@@ -363,76 +425,142 @@ class Job:
         out["tomorrow"] = tomorrow.isoformat()
         return out
 
+    def stock_dossier(self, s, anns10, news10, oi_map, latest_pdf=""):
+        x = self.stocks[s]
+        bars = x["bars"]
+        t = A.tech(bars) or {}
+        qf = A.quarter_facts(x["filings"][:5]) or {}
+        r1 = (bars[-1]["c"] / bars[-1]["pc"] - 1) if bars else None
+        r5 = A.chain_ret(bars, len(bars) - 5, 5)
+        r10 = A.chain_ret(bars, len(bars) - 10, 10)
+        r21 = t.get("r21")
+        oi = oi_map.get(s)
+        oi_txt = A.pct(oi["doi"]) if oi and oi.get("doi") is not None else "n/a"
+        close = t.get("close")
+        sma50 = t.get("sma50")
+        pos50 = f"{'above' if sma50 and close and close > sma50 else 'below'} ({round(sma50 or 0, 1)})" if sma50 else "n/a"
+        fil_lines = [
+            f"{a.get('an_dt')}: {a.get('desc')} - {(a.get('attchmntText') or '')[:160]}"
+            for a in anns10[:5]
+        ]
+        if latest_pdf:
+            fil_lines[0] += f" | PDF: {latest_pdf[:400]}"
+        q_lbl = A.quarter_label(qf["qe"]) if qf.get("qe") else "n/a"
+        return "\n".join([
+            f"Stock: {x['name']} ({s})",
+            f"Price: close {close}, 1d {A.pct(r1, 1)}, 5d {A.pct(r5, 1)}, 10d {A.pct(r10, 1)}, 21d {A.pct(r21, 1)}; vs 50-DMA {pos50}; Live OI {oi_txt}",
+            f"Latest Quarter ({q_lbl}): rev Rs.{A.inr(qf.get('rev'))} cr ({A.pct(qf.get('rev_yoy'))} YoY, {A.pct(qf.get('rev_qoq'))} QoQ), "
+            f"PAT Rs.{A.inr(qf.get('pat'))} cr ({A.pct(qf.get('pat_yoy'))} YoY, {A.pct(qf.get('pat_qoq'))} QoQ)",
+            "Last 10d NSE filings: " + ("; ".join(fil_lines) if fil_lines else "none"),
+            "Last 10d news & ratings: " + ("; ".join(news10) if news10 else "none"),
+        ])
+
     def event_signals(self):
         since = self.news_since()
-        cands = []
+        ctx_since = self.now - dt.timedelta(days=10)
+        by_sym_10d = {}
         for s, x in self.stocks.items():
+            if s in getattr(self, "results_syms", ()):
+                continue
+            anns10 = []
             for a in x["anns"]:
                 when = parse_date(a.get("an_dt"))
-                if not when or when < since or A.is_routine(a.get("desc")):
+                if not when or when < ctx_since or A.is_routine(a.get("desc")):
                     continue
-                if s in getattr(self, "results_syms", ()):
-                    continue
-                cands.append((s, when, a))
-        self.progress(f"Reading {len(cands)} recent non-routine filings")
+                anns10.append((when, a))
+            if anns10:
+                anns10.sort(key=lambda pair: pair[0], reverse=True)
+                by_sym_10d[s] = anns10
+
+        try:
+            oi_map = (self.n.live_oi_spurts() or {}).get("data", {})
+        except RuntimeError:
+            oi_map = {}
+
+        self.progress(f"Reading {len(by_sym_10d)} stocks with 10d non-routine filings")
         items, enriched = [], []
-        for i, (s, when, a) in enumerate(sorted(cands, key=lambda c: c[1], reverse=True)[:150]):
+        cands = []
+        for s, anns10 in by_sym_10d.items():
+            when, a = anns10[0]
+            if when < since:
+                continue
+            cands.append((s, when, a, anns10))
+
+        for i, (s, when, a, anns10) in enumerate(sorted(cands, key=lambda c: c[1], reverse=True)[:80]):
             pdf = self.pdf_text(a.get("attchmntFile"))
             sent, strength, kw = A.classify(a.get("desc"), a.get("attchmntText"), pdf)
             if sent == "neutral":
                 continue
             amt = A.amount_cr(pdf or a.get("attchmntText"))
-            enriched.append({"id": str(i), "sym": s, "when": when, "a": a, "sent": sent,
-                             "strength": strength, "kw": kw, "amt": amt, "pdf": pdf})
-            items.append({"id": str(i), "text": f"{a.get('desc')}. {a.get('attchmntText')}. {pdf[:1500]}"})
-        judged = llm.one_liners(items)
-        lines = {k: v["line"] for k, v in judged.items() if v.get("line")}
-        kept, dropped = [], []
-        for e in enriched:
-            x = self.stocks[e["sym"]]
-            t = A.tech(x["bars"])
-            f = A.quarter_facts(x["filings"][:5]) or {}
-            e["mcap"] = f.get("shares") * t["close"] / 1e7 if (f.get("shares") and t) else None
-            j = judged.get(e["id"], {})
-            if e["amt"] and e["mcap"] and e["amt"] < 0.001 * e["mcap"]:
-                dropped.append(f"{x['name']}: Rs.{A.inr(e['amt'], 2)} cr is under 0.1% of market cap")
-                continue
-            if j.get("material") is False or j.get("impact") == "neutral":
-                dropped.append(f"{x['name']}: {j.get('line') or e['a'].get('desc')} (LLM: not price-moving)")
-                continue
-            llm_sent = {"positive": "pos", "negative": "neg"}.get(j.get("impact"))
-            if llm_sent and llm_sent != e["sent"]:
-                e["sent"], e["strength"] = llm_sent, 1
-            kept.append(e)
-        self.filtered_events = dropped
-        latest = {}
-        for e in kept:
-            if e["sym"] not in latest or e["when"] > latest[e["sym"]]["when"]:
-                latest[e["sym"]] = e
-        out = []
-        for s, e in latest.items():
             x = self.stocks[s]
             t = A.tech(x["bars"])
-            mcap = e["mcap"]
-            if e["sent"] == "pos":
-                sig = "WATCH UP"
-            else:
-                sig = "STRONG SELL" if e["strength"] >= 3 else "SELL"
+            f = A.quarter_facts(x["filings"][:5]) or {}
+            mcap = f.get("shares") * t["close"] / 1e7 if (f.get("shares") and t) else None
+            if amt and mcap and amt < 0.001 * mcap:
+                self.filtered_events = getattr(self, "filtered_events", []) + [
+                    f"{x['name']}: Rs.{A.inr(amt, 2)} cr is under 0.1% of market cap"
+                ]
+                continue
+            news10 = self.n.news_10d(x["name"], limit=5)
+            dossier = self.stock_dossier(s, [row for _, row in anns10], news10, oi_map, latest_pdf=pdf)
+            enriched.append({
+                "id": str(i), "sym": s, "when": when, "a": a, "sent": sent,
+                "strength": strength, "kw": kw, "amt": amt, "mcap": mcap,
+            })
+            items.append({"id": str(i), "text": dossier})
+
+        judged = llm.judge_dossiers(items)
+        dropped = list(getattr(self, "filtered_events", []))
+        out = []
+        for e in enriched:
+            s = e["sym"]
+            x = self.stocks[s]
+            t = A.tech(x["bars"])
+            j = judged.get(e["id"], {})
+            if j.get("material") is False or j.get("verdict") == "neutral":
+                dropped.append(f"{x['name']}: {j.get('line') or e['a'].get('desc')} (10d context: not price-moving)")
+                continue
+            llm_sent = {"bullish": "pos", "bearish": "neg"}.get(j.get("verdict"))
+            if llm_sent:
+                e["sent"] = llm_sent
+                if j.get("conviction") == "high":
+                    e["strength"] = max(e["strength"], 3)
+                elif j.get("conviction") == "low":
+                    e["strength"] = 1
+
             ri = A.reaction_index(x["bars"], e["when"])
             since_ev = A.chain_ret(x["bars"], ri, len(x["bars"]) - ri) if ri is not None else None
+            if e["sent"] == "neg" and since_ev is not None and since_ev > 0.005:
+                dropped.append(f"{x['name']}: negative filing ignored by market ({A.pct(since_ev, 1)} since)")
+                continue
+            if e["sent"] == "pos" and since_ev is not None and since_ev < -0.01:
+                dropped.append(f"{x['name']}: positive filing rejected by market ({A.pct(since_ev, 1)} since)")
+                continue
+            if e["sent"] == "pos" and ri is not None and len(x["bars"]) - ri >= 1:
+                dropped.append(f"{x['name']}: stale positive filing after reaction session (backtest negative)")
+                continue
+            if e["sent"] == "neg" and ri is not None and len(x["bars"]) - ri >= 1 and (since_ev is None or since_ev > -0.015):
+                dropped.append(f"{x['name']}: negative filing lacked -1.5% confirmation ({A.pct(since_ev, 1)})")
+                continue
+
+            sig = "WATCH UP" if e["sent"] == "pos" else ("STRONG SELL" if e["strength"] >= 3 else "SELL")
             note = ""
             if since_ev is not None:
-                agree = (since_ev > 0) == ("BUY" in sig)
+                agree = (since_ev > 0) == (e["sent"] == "pos")
                 note = f"stock {A.pct(since_ev, 1)} since" + ("" if agree or abs(since_ev) < .02 else " (market disagrees)")
             lv = A.levels(sig, t)
             if not lv:
                 continue
             fallback = f"{e['a'].get('desc')}: '{e['kw']}'" + (f", about Rs.{A.inr(e['amt'])} cr" if e["amt"] else "")
-            out.append({"signal": sig, "name": x["name"], "sym": s, **lv,
-                        "trigger": f"{e['a'].get('desc')} ({e['when']:%d %b %H:%M})",
-                        "event_date": f"{e['when']:%a %d %b %Y, %H:%M}", "event_kind": e["a"].get("desc") or "Filing",
-                        "why": lines.get(e["id"]) or fallback, "reaction": note,
-                        "source": e["a"].get("attchmntFile")})
+            out.append({
+                "signal": sig, "name": x["name"], "sym": s, **lv,
+                "kind": "news", "horizon": movers.HORIZON["news"],
+                "trigger": f"{e['a'].get('desc')} ({e['when']:%d %b %H:%M})",
+                "event_date": f"{e['when']:%a %d %b %Y, %H:%M}", "event_kind": e["a"].get("desc") or "Filing",
+                "why": j.get("line") or fallback, "reaction": note,
+                "source": e["a"].get("attchmntFile"),
+            })
+        self.filtered_events = dropped
         return out
 
     def case_studies(self):
@@ -440,12 +568,18 @@ class Job:
         start = self.today - dt.timedelta(days=400)
         for s in CASE_SYMBOLS:
             try:
-                fil = self.quarters_with_numbers(self.n.filings(s), 9)
                 bars = self.n.history(s, start)
-                anns = self.n.announcements(self.today - dt.timedelta(days=365), self.today, symbol=s, ttl=86400)
             except RuntimeError as e:
                 self.notes.append(f"case {s}: {e}")
                 continue
+            try:
+                fil = self.quarters_with_numbers(self.n.filings(s), 9)
+            except RuntimeError:
+                fil = []
+            try:
+                anns = self.n.announcements(self.today - dt.timedelta(days=365), self.today, symbol=s, ttl=86400)
+            except RuntimeError:
+                anns = []
             name = self.stocks.get(s, {}).get("name") or (fil[0]["name"] if fil else s)
             results = []
             for i, q in enumerate(fil[:5]):
@@ -569,44 +703,113 @@ SIGNAL_EMOJI = {"STRONG BUY": "🟢🚀", "BUY": "🟢", "BUY (RISKY)": "🟡", 
 TAG_EMOJI = {"A": "⭐", "B-L1": "✅", "B-L2": "✅", "D": "⚠️"}
 
 
+def slot_for(t):
+    return "morning" if t < dt.time(9, 15) else "open" if t < dt.time(13, 45) else "btst"
+
+
+SLOT_LABEL = {"morning": "08:45 Pre-Market", "open": "09:30 Open Confirmation", "btst": "14:00 BTST / Pre-Close"}
+MAX_TG_PICKS = 10
+
+
 def telegram_text(r):
     url = os.getenv("DASHBOARD_URL", "http://localhost:8379")
-    L = [f"📡 <b>Pre-Results Radar</b> | {r['generated_at']}"]
-    week = {}
-    for tag, key in (("A", "A"), ("B-L1", "B1"), ("B-L2", "B2"), ("D", "D")):
-        for i in r.get(key, []):
-            week.setdefault(i["date"], []).append((i["name"], tag, i["bullets"][0] if i["bullets"] else ""))
-    L.append("\n📅 <b>Week ahead (F&amp;O results)</b>")
-    if not week:
-        L.append("No qualifying F&amp;O names reporting in the next 7 days.")
-    for d in sorted(week):
-        L.append(f"<u>{dt.date.fromisoformat(d):%a %d %b}</u>")
-        for n_, tag, why in week[d]:
-            L.append(f"{TAG_EMOJI.get(tag, '•')} {esc(n_)} [{tag}] {esc(why)}")
-    if r.get("C"):
-        L.append("\n⏰ <b>Tomorrow</b>: " + ", ".join(esc(i["name"]) for i in r["C"]))
-    if r.get("signals"):
-        L.append("\n📊 <b>Signals</b> (results movers first; CMP = live price or last close)")
-        prio = {"results": 0, "follow-through": 1, "pre-results": 2, "news": 3}
-        for s in sorted(r["signals"], key=lambda x: prio.get(x.get("kind"), 9))[:20]:
+    slot = r.get("slot") or "morning"
+    L = [f"📡 <b>Pre-Results Radar</b> ({SLOT_LABEL.get(slot, slot)}) | {r['generated_at']}"]
+    prio_by_slot = {
+        "morning": {"results": 0, "results-short": 0, "pre-results": 1, "news": 2, "open-long": 3, "open-short": 3, "btst-buy": 4, "btst-sell": 4},
+        "open": {"results": 0, "results-short": 0, "open-long": 1, "open-short": 1, "news": 2, "pre-results": 3, "btst-buy": 4, "btst-sell": 4},
+        "btst": {"btst-buy": 0, "btst-sell": 0, "results": 1, "results-short": 1, "pre-results": 2, "news": 3, "open-long": 4, "open-short": 4},
+    }
+    prio = prio_by_slot.get(slot, prio_by_slot["morning"])
+    ranked_sigs = sorted(
+        r.get("signals") or [],
+        key=lambda x: (
+            x["signal"].startswith("WATCH"),
+            prio.get(x.get("kind"), 9),
+            0 if x["signal"].startswith("STRONG") else 1,
+            -abs(x.get("oi_chg") or 0),
+            -abs(x.get("today") or 0),
+            x["name"],
+        ),
+    )
+    picks_left = MAX_TG_PICKS
+    picked_syms = set()
+    sig_picks = []
+    for s in ranked_sigs:
+        if picks_left <= 0:
+            break
+        if s["sym"] in picked_syms:
+            continue
+        sig_picks.append(s)
+        picked_syms.add(s["sym"])
+        picks_left -= 1
+
+    likely_picks = []
+    for x in r.get("likely") or []:
+        if picks_left <= 0:
+            break
+        if x["sym"] in picked_syms:
+            continue
+        likely_picks.append(x)
+        picked_syms.add(x["sym"])
+        picks_left -= 1
+
+    if sig_picks:
+        L.append(f"\n📊 <b>Signals ({len(sig_picks)}/{MAX_TG_PICKS} max picks)</b> · CMP = live or last close")
+        for s in sig_picks:
             head = f"\n{SIGNAL_EMOJI.get(s['signal'], '•')} <b>{s['signal']}</b> · <b>{esc(s['name'])}</b>\n"
-            when = f"   📅 {esc(s['event_date'])} · {esc(s.get('event_kind', ''))}\n" if s.get("event_date") else ""
-            cond = "if it confirms: " if s["signal"].startswith("WATCH") else ""
-            price = f"   CMP {A.inr(s['cmp'], 2)} | {cond}🎯 {A.inr(s['target'], 2)} | 🛑 {A.inr(s['stop'], 2)}\n"
-            L.append(head + when + price + f"   {esc(s['why'][:230])}")
+            oi_txt = f" · OI {A.pct(s['oi_chg'])}" if s.get("oi_chg") is not None else ""
+            when = f"   📅 {esc(s['event_date'])} · {esc(s.get('event_kind', ''))}{oi_txt}\n" if s.get("event_date") else ""
+            cond = "if confirms: " if s["signal"].startswith("WATCH") else ""
+            h = s.get("horizon") or 3
+            hold = "exit intraday/close (1d)" if h == 1 else f"hold up to {h}d or till tgt/stop"
+            price = f"   CMP {A.inr(s['cmp'], 2)} | {cond}🎯 {A.inr(s['target'], 2)} | 🛑 {A.inr(s['stop'], 2)} | ⏱️ {hold}\n"
+            L.append(head + when + price + f"   {esc(s['why'][:220])}")
+    else:
+        L.append("\n📊 <b>Signals</b>: No confirmed BUY/SELL triggers right now.")
+
+    lm = r.get("live_movers")
+    if lm:
+        g_txt = ", ".join(
+            f"{esc(m['sym'])} {A.pct(m['chg'], 1)}" + (f" (OI {A.pct(m['oi_chg'])})" if m.get("oi_chg") is not None else "")
+            for m in lm.get("gainers", [])[:5]
+        )
+        l_txt = ", ".join(
+            f"{esc(m['sym'])} {A.pct(m['chg'], 1)}" + (f" (OI {A.pct(m['oi_chg'])})" if m.get("oi_chg") is not None else "")
+            for m in lm.get("losers", [])[:5]
+        )
+        L.append(f"\n🚀 <b>Live Top Movers + OI</b> ({esc(lm.get('time', ''))})")
+        if g_txt:
+            L.append(f"⬆️ Gainers: {g_txt}")
+        if l_txt:
+            L.append(f"⬇️ Losers: {l_txt}")
+
     if r.get("themes"):
         L.append("\n🔥 <b>Live sector themes</b> (3+ F&amp;O names in NSE top-20 movers)")
         for t in r["themes"][:4]:
             L.append(f"{'⬆️' if t['side'] == 'up' else '⬇️'} <b>{esc(t['industry'])}</b>: "
                      + ", ".join(f"{esc(m['name'].split(' Ltd')[0])} {A.pct(m['chg'], 1)}" for m in t["movers"][:6]))
-    if r.get("likely"):
-        x0 = r["likely"][0]
-        L.append(f"\n🎲 <b>Likely big movers on {dt.date.fromisoformat(x0['for_session']):%a %d %b}</b> "
-                 f"(prediction from the {dt.date.fromisoformat(x0['as_of']):%d %b} close; chance of a top-10 F&amp;O "
-                 f"gainer or loser, normal is 9%; direction ↕️ not predictable)")
-        for x in r["likely"][:8]:
+
+    if likely_picks:
+        x0 = likely_picks[0]
+        L.append(f"\n🎲 <b>High-movement candidates for {dt.date.fromisoformat(x0['for_session']):%a %d %b}</b> "
+                 f"({len(likely_picks)} watch picks, total cap {MAX_TG_PICKS}; from {dt.date.fromisoformat(x0['as_of']):%d %b} close)")
+        for x in likely_picks:
             arrow = {"UP": "⬆️", "DOWN": "⬇️"}.get(x["lean"], "↕️")
             L.append(f"{arrow} {esc(x['name'])}: {x['p'] * 100:.0f}% | {esc(x['why'][:90])}")
+
+    week = {}
+    for tag, key in (("A", "A"), ("B-L1", "B1"), ("B-L2", "B2"), ("D", "D")):
+        for i in r.get(key, []):
+            week.setdefault(i["date"], []).append((i["name"], tag, i["bullets"][0] if i["bullets"] else ""))
+    if week:
+        L.append("\n📅 <b>Week ahead (F&amp;O results)</b>")
+        for d in sorted(week):
+            L.append(f"<u>{dt.date.fromisoformat(d):%a %d %b}</u>")
+            for n_, tag, why in week[d][:6]:
+                L.append(f"{TAG_EMOJI.get(tag, '•')} {esc(n_)} [{tag}] {esc(why)}")
+    if r.get("C"):
+        L.append("\n⏰ <b>Tomorrow</b>: " + ", ".join(esc(i["name"]) for i in r["C"]))
     ts = r.get("track_summary")
     if ts:
         L.append(f"\n🧾 <b>Tracker</b>: {ts['n']} closed signals, {ts['working'] * 100:.0f}% made money, "
@@ -618,12 +821,6 @@ def telegram_text(r):
         bits += [f"new: {x}" for x in ch.get("new_signals", [])[:8]]
         if bits:
             L.append("\n🔄 <b>Changes</b>\n" + esc("\n".join(bits)))
-    if r.get("excluded"):
-        L.append("\n🚫 <b>Excluded</b>: " + esc("; ".join(f"{e['name']} ({e['reason']})" for e in r["excluded"][:10])))
-    bt = r.get("backtest", {})
-    for row in bt.get("summary", []):
-        if row["signal"] in ("STRONG BUY", "BUY") and row.get("win_r1") is not None:
-            L.append(f"📈 Backtest {row['signal']}: win {row['win_r1'] * 100:.0f}% next day, avg {A.pct(row['avg_r1'], 1)} (n={row['n_r1']})")
     L.append(f"\n🔗 Dashboard: {url}")
     return "\n".join(L)
 

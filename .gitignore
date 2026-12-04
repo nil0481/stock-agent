@@ -1,7 +1,7 @@
 # Local secrets (keep shareable examples)
 .env
 .env.*
-.env.example
+!.env.example
 
 
 # Python bytecode, virtual environments, and tooling caches

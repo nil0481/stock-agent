@@ -80,7 +80,7 @@ POS = (
 GOVERNANCE = ("sebi order", "forensic audit", "fraud", "auditor has resigned", "resignation of statutory auditor",
               "resignation of auditor", "default in payment", "default in repayment", "enforcement directorate",
               "insolvency")
-AMOUNT = re.compile(r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)\s*(crore|crores|cr|lakh|lakhs|million|mn|billion|bn)\b", re.I)
+AMOUNT = re.compile(r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)(?:\s*(crore|crores|cr|lakh|lakhs|million|mn|billion|bn)\b)?", re.I)
 
 
 def amount_cr(text):
@@ -90,8 +90,13 @@ def amount_cr(text):
             v = float(num.replace(",", ""))
         except ValueError:
             continue
-        u = unit.lower()
-        v = v if u.startswith("cr") else v / 100 if u.startswith("lakh") else v / 10 if u in ("million", "mn") else v * 100
+        u = (unit or "").lower()
+        if not u:
+            if v < 10000:
+                continue  # ignore tiny rupee references without unit (e.g. face value Rs.10)
+            v = v / 1e7
+        else:
+            v = v if u.startswith("cr") else v / 100 if u.startswith("lakh") else v / 10 if u in ("million", "mn") else v * 100
         best = max(best or 0, v)
     return best
 
@@ -139,6 +144,12 @@ def classify(desc, text, pdf_text=""):
 def is_routine(desc):
     d = (desc or "").lower()
     return any(k in d for k in ROUTINE)
+
+
+def is_split_bar(b):
+    """Detect unadjusted bonus/split gap where open jumps >25% vs prev close while intraday range stays normal."""
+    o, pc, c = b.get("o"), b.get("pc"), b.get("c")
+    return bool(o and pc and c and abs(o / pc - 1) > 0.25 and abs(c / o - 1) < 0.15)
 
 
 # ---------------------------------------------------------------- price helpers
@@ -206,10 +217,16 @@ def quarter_facts(qs):
         return None
     f = {"qe": L["qe"], "rev": L.get("rev_cr"), "pat": L.get("pat_cr")}
     f["rev_qoq"] = growth(L.get("rev_cr"), qs[1].get("rev_cr")) if len(qs) > 1 else None
+    f["pat_qoq"] = growth(L.get("pat_cr"), qs[1].get("pat_cr")) if len(qs) > 1 else None
     yoy = qs[4] if len(qs) > 4 else None
     f["rev_yoy"] = growth(L.get("rev_cr"), yoy.get("rev_cr")) if yoy else None
     f["pat_yoy"] = growth(L.get("pat_cr"), yoy.get("pat_cr")) if yoy else None
     f["pat_prev_year"] = yoy.get("pat_cr") if yoy else None
+    f["strong_qtr"] = bool(
+        (f["pat_yoy"] or -1) > 0.10
+        and (f["rev_yoy"] or -1) > 0.05
+        and (f["pat_qoq"] or -1) > 0
+    )
     ups = 0
     trans = 0
     for a, b in zip(qs[0:3], qs[1:4]):
@@ -302,10 +319,6 @@ def signal_from(bucket_, pts, f):
         return "BUY"
     if bucket_ == "D":
         return "BUY (RISKY)"
-    if pts["total"] < 25:
-        return "STRONG SELL"
-    if pts["total"] < 35 and pts["momentum"] <= 3:
-        return "SELL"
     return None
 
 

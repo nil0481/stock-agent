@@ -413,9 +413,18 @@ class NSE:
         return [b for b in out if b["c"] and b["pc"]]
 
 
+def _ensure_universe(self):
+    if self.upstox and not self.upstox._universe:
+        try:
+            self.fo_symbols()
+        except Exception:
+            pass
+
+
 def _live_quote(self, symbol, ttl=60):
     """Live/last quote from Upstox (bulk-cached) when enabled, else NSE NextApi."""
     if self.upstox:
+        _ensure_universe(self)
         try:
             q = self.upstox.live_quote(symbol, ttl=ttl)
             if q:
@@ -472,6 +481,7 @@ def _fo_oi(self, d_iso):
 def _fo_movers(self, ttl=120):
     """Live top-20 F&O gainers and losers (Upstox bulk quotes when enabled, else NSE)."""
     if self.upstox:
+        _ensure_universe(self)
         try:
             quotes = self.upstox.bulk_quotes(ttl=ttl)
             valid = [(s, q) for s, q in quotes.items() if q.get("chg") is not None and q.get("last")]
@@ -511,6 +521,7 @@ def _latest_eod_oi(self, before_date=None):
 def _live_oi_spurts(self, ttl=120):
     """Live F&O underlying OI spurts during market hours (Upstox live FUT OI vs EOD bhavcopy, else NSE)."""
     if self.upstox:
+        _ensure_universe(self)
         try:
             live_fut = self.upstox.bulk_futures_oi(ttl=ttl)
             _, prev_oi_map = _latest_eod_oi(self)
@@ -554,6 +565,7 @@ def _live_oi_spurts(self, ttl=120):
 def _live_futures_oi(self, symbol, ttl=120):
     """Live stock futures (FUTSTK) total OI, change in OI, and fractional change for one symbol."""
     if self.upstox:
+        _ensure_universe(self)
         try:
             sp = _live_oi_spurts(self, ttl=ttl)
             row = (sp or {}).get("data", {}).get(symbol)
@@ -578,23 +590,49 @@ NSE.live_oi_spurts = _live_oi_spurts
 NSE.live_futures_oi = _live_futures_oi
 
 
-def _news_10d(self, company_name, limit=6, ttl=3 * 3600):
-    """Last 10 days of public news & brokerage ratings via Google News RSS (cached)."""
+_NEWS_NOISE = (
+    "simply wall st", "share price today", "stock price & chart", "outlook for the week",
+    "taxguru", "stocks to buy, sell or hold today", "dividend history", "stock analysis -",
+    "marketsmojo", "univest", "share price target 202", "price prediction 202",
+    "fixed deposit", "tax saver deposit", " - scanx.trade", "schedules investor meet",
+    "rating reaffirmed", "ratings reaffirmed", "reaffirms",
+)
+_NEWS_PREF = (
+    "business today", "economic times", "moneycontrol", "cnbc", "business standard",
+    "livemint", "mint", "ndtv profit", "financial express", "reuters", "et now",
+)
+_NEWS_TERMS = (
+    'downgrade OR downgraded OR upgrade OR upgraded OR "target price" OR brokerage OR rating '
+    'OR Investec OR Jefferies OR CLSA OR Nomura OR HSBC OR Citi OR Motilal OR Kotak '
+    'OR Nuvama OR Goldman OR Morgan OR UBS OR Bernstein OR BofA OR deal OR order OR RBI OR SEBI OR slide OR surge'
+)
+
+
+def _news_query(short):
+    clean = short.replace("(", " ").replace(")", " ")
+    words = [w for w in clean.split() if w.lower() not in ("india", "of", "the", "and")]
+    if len(words) >= 2:
+        # Unquoted fallback lets minor press spelling variants (e.g. "Citi Union Bank") match
+        base = f'("{short}" OR {" ".join(words[:3])})'
+    else:
+        base = f'"{short}" (stock OR share OR shares OR NSE OR target OR brokerage OR rating)'
+    return f"{base} ({_NEWS_TERMS}) when:10d", words
+
+
+def _news_10d(self, company_name, limit=6, ttl=1800, symbol=None):
+    """Last 10 days of public news & brokerage ratings via Google News RSS (sorted newest first)."""
+    import email.utils
     import xml.etree.ElementTree as ET
 
     short = (company_name or "").split(" Ltd")[0].split(" Limited")[0].strip()
     if not short:
         return []
-    key = f"gnews10d:{short}"
+    key = f"gnews10d_v2:{short}:{symbol or ''}"
     v = self._cache_get(key, ttl)
     if v is not None:
         return v
-    q = (
-        f'"{short}" (rating OR target OR buy OR sell OR HSBC OR Motilal OR Jefferies '
-        f'OR Nomura OR CLSA OR deal OR order OR arbitration OR SEBI) when:10d'
-    )
+    q, words = _news_query(short)
     url = f"https://news.google.com/rss/search?q={requests.utils.quote(q)}&hl=en-IN&gl=IN&ceid=IN:en"
-    out = []
     try:
         try:
             r = requests.get(url, headers={"User-Agent": UA}, timeout=15)
@@ -602,13 +640,37 @@ def _news_10d(self, company_name, limit=6, ttl=3 * 3600):
             r = requests.get(url, headers={"User-Agent": UA}, timeout=15, proxies={"http": None, "https": None})
         r.raise_for_status()
         root = ET.fromstring(r.content)
-        for item in root.findall("./channel/item")[:limit]:
-            pub = (item.findtext("pubDate") or "")[:16].strip()
-            title = (item.findtext("title") or "").strip()
-            if title:
-                out.append(f"{pub}: {title}" if pub else title)
     except Exception:
         return []
+    now_ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).replace(tzinfo=None)
+    cutoff = now_ist - dt.timedelta(days=10)
+    toks = [w.lower() for w in words if len(w) >= 3]
+    need = 1 if len(toks) <= 1 else max(2, len(toks) - 1)
+    sym_l = (symbol or "").lower()
+    by_norm = {}
+    for item in root.findall("./channel/item"):
+        title = (item.findtext("title") or "").strip()
+        tl = title.lower()
+        if not title or any(n in tl for n in _NEWS_NOISE):
+            continue
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        try:
+            ts = email.utils.parsedate_to_datetime(pub_raw)
+            if ts.tzinfo:
+                ts = ts.astimezone(dt.timezone(dt.timedelta(hours=5, minutes=30))).replace(tzinfo=None)
+        except Exception:
+            continue
+        if ts < cutoff:
+            continue
+        if (not sym_l or sym_l not in tl) and sum(1 for w in toks if w in tl) < need:
+            continue
+        norm = tl.rsplit(" - ", 1)[0][:65]
+        pref = 1 if any(p in tl for p in _NEWS_PREF) else 0
+        cur = by_norm.get(norm)
+        if cur is None or (pref, ts) > (cur[0], cur[1]):
+            by_norm[norm] = (pref, ts, f"{ts:%a %d %b %H:%M}: {title}")
+    rows = sorted(by_norm.values(), key=lambda x: x[1], reverse=True)
+    out = [row[2] for row in rows[:limit]]
     self._cache_put(key, out)
     return out
 

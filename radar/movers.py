@@ -102,6 +102,7 @@ def build(job):
 
 HORIZON = {
     "news": 2,
+    "news-short": 1,
     "news (old rules)": 2,
     "results": 3,
     "results-short": 1,
@@ -109,6 +110,7 @@ HORIZON = {
     "open-short": 1,
     "btst-buy": 3,
     "btst-sell": 3,
+    "btst-sell-2d": 2,
     "pre-results": 5,
 }
 
@@ -320,7 +322,7 @@ def live_movers_oi(job):
             news_head = None
             if idx < 3:
                 try:
-                    heads = job.n.news_10d(name, limit=1)
+                    heads = job.n.news_10d(name, limit=1, ttl=900, symbol=s)
                     news_head = heads[0] if heads else None
                 except Exception:
                     news_head = None
@@ -373,11 +375,13 @@ def open_signals(job):
             continue
         gap = q["open"] / q["prev"] - 1
         chg = q["chg"]
+        if chg > 0.045:
+            continue  # already spiked intraday; do not chase peak
         if not (gap >= 0.015 or (chg >= 0.02 and q["last"] >= q["open"])):
             continue
         x = job.stocks[s]
         t = A.tech(x["bars"])
-        if not t:
+        if not t or t["r21"] > 0.15:
             continue
         qf = A.quarter_facts(x["filings"][:5]) or {}
         strong_qtr = qf.get("strong_qtr", False)
@@ -458,26 +462,42 @@ def open_signals(job):
     return out
 
 
-def _btst_eval(job, x, s, r1, r5, sma50, price, t, doi, live, when_label):
+def _btst_eval(job, x, s, r1, r5, sma50, price, t, doi, live, when_label, prev_doi=None):
     """Evaluate confirmed 15:00 BTST / BT-Sell rules with quarterly YoY+QoQ filter."""
-    if not sma50 or not t or price <= sma50 or r1 >= -0.02:
+    if not sma50 or not t or r1 >= -0.02:
         return None
     qf = A.quarter_facts(x["filings"][:5]) or {}
     strong_qtr = qf.get("strong_qtr", False)
     tt = dict(t, close=price)
     if doi is not None and doi > 0.05 and not strong_qtr:
-        lv = A.levels("SELL", tt)
-        if lv:
-            return {
-                "signal": "SELL", "name": x["name"], "sym": s, **lv,
-                "kind": "btst-sell", "horizon": HORIZON["btst-sell"],
-                "trigger": f"{A.pct(r1, 1)} today, FUT OI {A.pct(doi)}, above 50-DMA (no strong qtr)",
-                "event_date": when_label, "event_kind": "BT-Sell (short buildup)",
-                "why": f"Fresh short buildup ({A.pct(doi)} OI) on {A.pct(r1, 1)} drop above 50-DMA without strong YoY+QoQ growth. "
-                       f"Backtest (May-Nov 2026): +2.2% to +2.8% over 3 sessions (68-77% win).",
-                "live": live, "today": r1, "oi_chg": doi,
-            }
-    if r5 is not None and r5 < -0.05 and (doi is None or doi <= 0.05):
+        if price > sma50:
+            sig = "STRONG SELL" if (prev_doi is not None and prev_doi > 0.10) else "SELL"
+            lv = A.levels(sig, tt)
+            if lv:
+                oi_note = f"{A.pct(doi)} OI" + (f" (after {A.pct(prev_doi)} prev)" if prev_doi and prev_doi > 0.05 else "")
+                return {
+                    "signal": sig, "name": x["name"], "sym": s, **lv,
+                    "kind": "btst-sell", "horizon": HORIZON["btst-sell"],
+                    "trigger": f"{A.pct(r1, 1)} today, FUT OI {A.pct(doi)}, above 50-DMA (no strong qtr)",
+                    "event_date": when_label, "event_kind": "BT-Sell (short buildup)",
+                    "why": f"Fresh short buildup ({oi_note}) on {A.pct(r1, 1)} drop above 50-DMA without strong YoY+QoQ growth. "
+                           f"Backtest (May-Nov 2026): +2.2% to +2.8% over 3 sessions (68-77% win).",
+                    "live": live, "today": r1, "oi_chg": doi,
+                }
+        elif prev_doi is not None and prev_doi > 0.10:
+            sig = "STRONG SELL" if r1 <= -0.04 else "SELL"
+            lv = A.levels(sig, tt)
+            if lv:
+                return {
+                    "signal": sig, "name": x["name"], "sym": s, **lv,
+                    "kind": "btst-sell-2d", "horizon": HORIZON["btst-sell-2d"],
+                    "trigger": f"{A.pct(r1, 1)} today, FUT OI {A.pct(doi)} after {A.pct(prev_doi)} prev OI",
+                    "event_date": when_label, "event_kind": "2-day OI short breakdown",
+                    "why": f"2-day consecutive OI surge ({A.pct(prev_doi)} prev -> {A.pct(doi)} live) on {A.pct(r1, 1)} drop without strong YoY+QoQ growth. "
+                           f"Backtest: +1.46% avg over 2 sessions (65.2% win).",
+                    "live": live, "today": r1, "oi_chg": doi,
+                }
+    if price > sma50 and r5 is not None and r5 < -0.05 and (doi is None or doi <= 0.05):
         sig = "STRONG BUY" if strong_qtr else "BUY"
         lv = A.levels(sig, tt)
         if lv:
@@ -494,15 +514,30 @@ def _btst_eval(job, x, s, r1, r5, sma50, price, t, doi, live, when_label):
     return None
 
 
+def _doi_from_bhav(vals):
+    if vals and vals[0] > vals[1] > -vals[0] and vals[0] - vals[1] > 0:
+        return vals[1] / (vals[0] - vals[1])
+    return None
+
+
 def btst_signals(job):
     """15:00 pre-close BTST / BT-Sell signals (backtest-confirmed across Pre-Nov & Nov-26):
     1) Fresh short buildup above 50-DMA without strong YoY+QoQ growth -> SELL (3 sessions)
-    2) Deep pullback in uptrend without short buildup -> BUY / STRONG BUY (3 sessions)
+    2) 2-day consecutive OI short breakdown (prev OI >+10%, today <=-2% + OI >+5%) -> SELL (2 sessions)
+    3) Deep pullback in uptrend without short buildup -> BUY / STRONG BUY (3 sessions)
     """
     out = []
     today_iso = job.today.isoformat()
     last_d = max((x["bars"][-1]["d"] for x in job.stocks.values() if x["bars"]), default=None)
     eod_ready = last_d == today_iso and bool(job.n.fo_oi(today_iso))
+    prev_d = None
+    if eod_ready:
+        prev_d = max((x["bars"][-2]["d"] for x in job.stocks.values() if len(x["bars"]) >= 2), default=None)
+    elif last_d:
+        prev_d = last_d if last_d < today_iso else max(
+            (x["bars"][-2]["d"] for x in job.stocks.values() if len(x["bars"]) >= 2), default=None
+        )
+    oi_prev = (job.n.fo_oi(prev_d) or {}) if prev_d else {}
 
     if eod_ready:
         oi_today = job.n.fo_oi(today_iso)
@@ -514,14 +549,14 @@ def btst_signals(job):
             sma50 = A.sma([k["c"] for k in bars], 50)
             r1 = b["c"] / b["pc"] - 1
             r5 = A.chain_ret(bars, len(bars) - 5, 5)
-            vals = oi_today.get(s)
-            doi = (vals[1] / (vals[0] - vals[1])) if (vals and vals[0] > vals[1] > -vals[0] and vals[0] - vals[1] > 0) else None
-            sig = _btst_eval(job, x, s, r1, r5, sma50, b["c"], A.tech(bars), doi, False, f"{today_iso} 15:00")
+            doi = _doi_from_bhav(oi_today.get(s))
+            pdoi = _doi_from_bhav(oi_prev.get(s))
+            sig = _btst_eval(job, x, s, r1, r5, sma50, b["c"], A.tech(bars), doi, False, f"{today_iso} 15:00", prev_doi=pdoi)
             if sig:
                 out.append(sig)
         return out
 
-    # Live 15:00 IST screening using oi-spurts + losers + pre-pullback candidates
+    # Live 15:00 IST screening using oi-spurts + losers + pre-pullback + prev-day OI buildup candidates
     try:
         oi_map = (job.n.live_oi_spurts() or {}).get("data", {})
     except RuntimeError:
@@ -538,10 +573,12 @@ def btst_signals(job):
         if len(bars) < 50:
             continue
         sma50 = A.sma([k["c"] for k in bars], 50)
-        if not sma50 or bars[-1]["c"] <= sma50 * 0.98:
-            continue
-        r4 = A.chain_ret(bars, len(bars) - 4, 4)
+        pdoi = _doi_from_bhav(oi_prev.get(s))
         oi_s = oi_map.get(s)
+        r4 = A.chain_ret(bars, len(bars) - 4, 4)
+        consec_oi = bool(pdoi and pdoi > 0.10 and oi_s and oi_s["doi"] >= 0.04)
+        if not consec_oi and (not sma50 or bars[-1]["c"] <= sma50 * 0.98):
+            continue
         if (oi_s and oi_s["doi"] >= 0.04) or s in losers or (r4 is not None and r4 <= -0.03):
             cands.add(s)
 
@@ -560,8 +597,9 @@ def btst_signals(job):
         except RuntimeError:
             pass
         fdoi = fut_oi.get("doi") if fut_oi else None
+        pdoi = _doi_from_bhav(oi_prev.get(s))
         sig = _btst_eval(job, x, s, q["chg"], r5, sma50, q["last"], A.tech(bars), fdoi, True,
-                         job.now.strftime("%a %d %b %Y, %H:%M"))
+                         job.now.strftime("%a %d %b %Y, %H:%M"), prev_doi=pdoi)
         if sig:
             out.append(sig)
     return out

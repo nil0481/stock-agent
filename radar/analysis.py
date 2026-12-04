@@ -327,7 +327,7 @@ def levels(sig, t):
     if not t or not t.get("atr"):
         return None
     c, a = t["close"], t["atr"]
-    k = 3 if sig.startswith("STRONG") else 2
+    k = 2.0 if sig.startswith("STRONG") else 1.5
     rnd = lambda x: round(round(x / 0.05) * 0.05, 2)
     if "BUY" in sig or sig == "WATCH UP":
         return {"cmp": rnd(c), "entry": rnd(c), "target": rnd(c + k * a), "stop": rnd(c - 1.5 * a)}

@@ -59,6 +59,30 @@ class ProxyFallbackTests(unittest.TestCase):
             self.assertEqual(get_mock.call_count, 3)
             self.assertEqual(nse.s.proxies, {})
 
+    def test_news_10d_sorts_newest_first_filters_noise_and_prefers_financial_outlets(self):
+        import datetime as dt
+        import email.utils
+        now = dt.datetime.now(dt.timezone.utc)
+        t_new = email.utils.format_datetime(now - dt.timedelta(hours=3))
+        t_dup = email.utils.format_datetime(now - dt.timedelta(hours=1))
+        t_mid = email.utils.format_datetime(now - dt.timedelta(days=2))
+        t_old = email.utils.format_datetime(now - dt.timedelta(days=20))
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?><rss><channel>
+            <item><title>CUB Outlook for the Week - Equitypandit</title><pubDate>{t_new}</pubDate></item>
+            <item><title>Citi Union Bank lenders with high gold loan exposure; targets - IndiaIPO</title><pubDate>{t_dup}</pubDate></item>
+            <item><title>City Union Bank old story - Economic Times</title><pubDate>{t_old}</pubDate></item>
+            <item><title>Smaller banks slide ahead of RBI Policy; City Union Bank down - Business Standard</title><pubDate>{t_mid}</pubDate></item>
+            <item><title>Citi Union Bank lenders with high gold loan exposure; targets - Business Today</title><pubDate>{t_new}</pubDate></item>
+        </channel></rss>""".encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            nse = NSE(Path(tmp), min_gap=0)
+            resp = Mock(status_code=200, content=xml)
+            with patch("radar.nse.requests.get", return_value=resp):
+                heads = nse.news_10d("City Union Bank Ltd.", limit=5, ttl=0, symbol="CUB")
+        self.assertEqual(len(heads), 2)
+        self.assertIn("Business Today", heads[0])
+        self.assertIn("Business Standard", heads[1])
+
 
 if __name__ == "__main__":
     unittest.main()

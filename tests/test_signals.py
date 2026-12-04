@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "radar"))
 import analysis as A
 import job
 import llm
+import movers
 import server
 
 
@@ -101,6 +102,67 @@ class SignalAndGuardTests(unittest.TestCase):
         server.add_log("test live log")
         self.assertEqual(len(server.logs), 1)
         self.assertIn("IST] test live log", server.logs[0])
+
+    def test_btst_eval_handles_2day_oi_breakdown_below_50dma(self):
+        fake_job = Mock()
+        x = {"name": "City Union Bank Ltd.", "filings": []}
+        t = {"close": 213.0, "atr": 10.0, "sma50": 226.4, "r21": -0.05}
+        # Below 50-DMA with 1-day OI only -> skipped
+        self.assertIsNone(movers._btst_eval(fake_job, x, "CUB", -0.055, -0.08, 226.4, 213.0, t, 0.08, True, "now", prev_doi=0.02))
+        # Below 50-DMA with 2-day consecutive OI surge (>+10% prev, >+5% today) -> STRONG SELL btst-sell-2d (2d)
+        sig = movers._btst_eval(fake_job, x, "CUB", -0.055, -0.08, 226.4, 213.0, t, 0.08, True, "now", prev_doi=0.18)
+        self.assertIsNotNone(sig)
+        self.assertEqual(sig["signal"], "STRONG SELL")
+        self.assertEqual(sig["kind"], "btst-sell-2d")
+        self.assertEqual(sig["horizon"], 2)
+
+    def test_live_news_signals_catches_brokerage_downgrade(self):
+        today = dt.date(2026, 12, 4)
+        bars = [{"d": (today - dt.timedelta(days=40 - i)).isoformat(), "o": 230.0, "h": 235.0, "l": 225.0, "c": 230.0, "pc": 230.0, "v": 1000000} for i in range(40)]
+        j = job.Job(progress=lambda _: None)
+        j.now = dt.datetime(2026, 12, 4, 13, 0)
+        j.today = today
+        j.holidays = set()
+        j.stocks = {"CUB": {"sym": "CUB", "name": "City Union Bank Ltd.", "bars": bars, "filings": [], "anns": [], "events": []}}
+        j.n = Mock()
+        j.n.fo_movers.return_value = {"time": "04-Dec-2026 13:00:00", "gainers": [], "losers": [{"sym": "CUB", "chg": -0.025, "ltp": 220.0}]}
+        j.n.live_oi_spurts.return_value = {"data": {"CUB": {"doi": 0.06}}}
+        j.n.news_10d.return_value = ["Fri 04 Dec 09:35: Investec downgrades City Union Bank to Hold, cuts target to Rs 245"]
+        j.n.live_quote.return_value = {"last": 220.0, "chg": -0.025, "open": 224.8, "prev": 225.4, "time": "04-Dec-2026 13:00:00"}
+        with patch.object(llm, "judge_dossiers", return_value={"CUB": {"verdict": "bearish", "conviction": "high", "material": True, "line": "Investec downgraded to Hold on gold-loan slowdown."}}):
+            sigs = j.live_news_signals(set())
+        self.assertEqual(len(sigs), 1)
+        self.assertEqual(sigs[0]["sym"], "CUB")
+        self.assertEqual(sigs[0]["signal"], "SELL")
+        self.assertEqual(sigs[0]["kind"], "news-short")
+        self.assertEqual(sigs[0]["horizon"], 1)
+
+    def test_live_news_signals_skips_extended_chase_and_uses_realistic_atr_levels(self):
+        today = dt.date(2026, 12, 4)
+        # Extended +20% 21d stock up +4.6% today -> must NOT chase BUY
+        bars = []
+        px = 134.0
+        for i in range(40):
+            pc = px
+            px = px * (1.009 if i >= 18 else 1.0)
+            bars.append({"d": (today - dt.timedelta(days=40 - i)).isoformat(), "o": px, "h": px + 2, "l": px - 2, "c": px, "pc": pc, "v": 1000000})
+        j = job.Job(progress=lambda _: None)
+        j.now = dt.datetime(2026, 12, 4, 13, 30)
+        j.today = today
+        j.holidays = set()
+        j.stocks = {"BANKINDIA": {"sym": "BANKINDIA", "name": "Bank of India", "bars": bars, "filings": [], "anns": [], "events": []}}
+        j.n = Mock()
+        j.n.fo_movers.return_value = {"time": "04-Dec-2026 13:30:00", "gainers": [{"sym": "BANKINDIA", "chg": 0.046, "ltp": 168.4}], "losers": []}
+        j.n.live_oi_spurts.return_value = {"data": {"BANKINDIA": {"doi": 0.05}}}
+        with patch.object(llm, "judge_dossiers", return_value={}):
+            sigs = j.live_news_signals(set())
+        self.assertEqual(sigs, [])
+        self.assertTrue(any("skipped BUY chase" in msg for msg in j.filtered_events))
+        # Verify ATR target multipliers are 2.0x (STRONG) and 1.5x (standard)
+        lv_std = A.levels("BUY", {"close": 100.0, "atr": 4.0})
+        lv_str = A.levels("STRONG BUY", {"close": 100.0, "atr": 4.0})
+        self.assertEqual(lv_std["target"], 106.0)
+        self.assertEqual(lv_str["target"], 108.0)
 
 
 if __name__ == "__main__":

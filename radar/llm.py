@@ -203,6 +203,7 @@ DOSSIER_PROMPT = (
     "- Fresh short buildup (down >2% + OI >+5%) above 50-DMA without strong YoY+QoQ growth has 68-77% 3d short win rate.\n"
     "- Deep 5-day pullback (<-5%) above 50-DMA without short buildup has 53-86% 3d bounce win rate.\n"
     "- Prior-day OI surge (>+5%) breaking up >=+1.5% at open has 57-73% 3d win rate (strongest with YoY+QoQ growth).\n"
+    "- Fresh brokerage downgrades/target cuts or sector shocks confirmed by >=2% intraday drop and OI buildup are bearish; fresh brokerage upgrades/top picks on unextended stocks (+1.5% to +3.5%) are bullish. Routine credit-rating reaffirmations, payment-network PR, investor meets, or clickbait SEO listicles are NOT material (`material:false`).\n"
     "Use ONLY facts provided; never invent numbers. Return only a JSON list of "
     '{"id":..., "verdict":"bullish"|"bearish"|"neutral", "conviction":"high"|"medium"|"low", "material":true|false, "line":"<=22 words"}.\n\n'
 )
@@ -244,7 +245,7 @@ def judge_dossiers(items):
     out, todo = {}, []
     for x in items:
         text = x["text"][:2200]
-        hit = _get(_key("dossier_v3", text))
+        hit = _get(_key("dossier_v5", text))
         if hit is not None:
             STATS["cached"] += 1
             out[x["id"]] = hit
@@ -282,7 +283,7 @@ def judge_dossiers(items):
             }
             out[rid] = res
             if res["verdict"]:
-                _put(_key("dossier_v3", src), res)
+                _put(_key("dossier_v5", src), res)
     return out
 
 

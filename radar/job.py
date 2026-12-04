@@ -192,11 +192,18 @@ class Job:
             self.progress("Checking 3 PM BTST & OI buildup setups")
             slot_signals = movers.btst_signals(self)
 
+        live_news_sigs = []
+        if slot in ("open", "btst"):
+            self.progress("Checking live movers for fresh brokerage & news catalysts")
+            cur_syms = {x["sym"] for x in (radar.get("signals", []) + mv_signals + ev_signals + slot_signals)}
+            live_news_sigs = self.live_news_signals(cur_syms)
+
         signals = (
             [dict(x, kind="pre-results", horizon=movers.HORIZON["pre-results"]) for x in radar.pop("signals")]
             + mv_signals
             + ev_signals
             + slot_signals
+            + live_news_sigs
         )
         self.progress("Live prices for signals")
         stamp = self.now.strftime("%d-%b-%Y")
@@ -217,7 +224,7 @@ class Job:
             mv = sg.get("today")
             is_up = "BUY" in sg["signal"] or sg["signal"] == "WATCH UP"
             is_dn = "SELL" in sg["signal"] or sg["signal"] == "WATCH DOWN"
-            against = mv is not None and sg.get("kind") in ("news", "open-long", "open-short") and \
+            against = mv is not None and sg.get("kind") in ("news", "news-short", "open-long", "open-short") and \
                 ((mv <= -0.02 and is_up) or (mv >= 0.02 and is_dn))
             if against:
                 self.filtered_events = getattr(self, "filtered_events", []) + [
@@ -234,8 +241,8 @@ class Job:
         by_sym = {}
         rank = {"STRONG BUY": 0, "STRONG SELL": 0, "BUY": 1, "SELL": 1, "BUY (RISKY)": 2, "WATCH UP": 3, "WATCH DOWN": 3}
         for sg in kept:
-            if sg.get("kind") in ("open-long", "open-short", "btst-buy", "btst-sell"):
-                heads = self.n.news_10d(sg["name"], limit=2)
+            if sg.get("kind") in ("open-long", "open-short", "btst-buy", "btst-sell", "btst-sell-2d"):
+                heads = self.n.news_10d(sg["name"], limit=2, ttl=900, symbol=sg["sym"])
                 if heads:
                     sg["why"] = f"{sg['why']} | News: {heads[0]}"
             cur = by_sym.get(sg["sym"])
@@ -425,7 +432,7 @@ class Job:
         out["tomorrow"] = tomorrow.isoformat()
         return out
 
-    def stock_dossier(self, s, anns10, news10, oi_map, latest_pdf=""):
+    def stock_dossier(self, s, anns10, news10, oi_map, latest_pdf="", live_q=None):
         x = self.stocks[s]
         bars = x["bars"]
         t = A.tech(bars) or {}
@@ -439,6 +446,10 @@ class Job:
         close = t.get("close")
         sma50 = t.get("sma50")
         pos50 = f"{'above' if sma50 and close and close > sma50 else 'below'} ({round(sma50 or 0, 1)})" if sma50 else "n/a"
+        live_txt = ""
+        if live_q and live_q.get("last") and live_q.get("chg") is not None:
+            gap = (live_q["open"] / live_q["prev"] - 1) if live_q.get("open") and live_q.get("prev") else None
+            live_txt = f"live {live_q['last']} ({A.pct(live_q['chg'], 1)} today" + (f", gap {A.pct(gap, 1)}" if gap is not None else "") + "); "
         fil_lines = [
             f"{a.get('an_dt')}: {a.get('desc')} - {(a.get('attchmntText') or '')[:160]}"
             for a in anns10[:5]
@@ -448,12 +459,120 @@ class Job:
         q_lbl = A.quarter_label(qf["qe"]) if qf.get("qe") else "n/a"
         return "\n".join([
             f"Stock: {x['name']} ({s})",
-            f"Price: close {close}, 1d {A.pct(r1, 1)}, 5d {A.pct(r5, 1)}, 10d {A.pct(r10, 1)}, 21d {A.pct(r21, 1)}; vs 50-DMA {pos50}; Live OI {oi_txt}",
+            f"Price: {live_txt}close {close}, 1d {A.pct(r1, 1)}, 5d {A.pct(r5, 1)}, 10d {A.pct(r10, 1)}, 21d {A.pct(r21, 1)}; vs 50-DMA {pos50}; Live OI {oi_txt}",
             f"Latest Quarter ({q_lbl}): rev Rs.{A.inr(qf.get('rev'))} cr ({A.pct(qf.get('rev_yoy'))} YoY, {A.pct(qf.get('rev_qoq'))} QoQ), "
             f"PAT Rs.{A.inr(qf.get('pat'))} cr ({A.pct(qf.get('pat_yoy'))} YoY, {A.pct(qf.get('pat_qoq'))} QoQ)",
             "Last 10d NSE filings: " + ("; ".join(fil_lines) if fil_lines else "none"),
             "Last 10d news & ratings: " + ("; ".join(news10) if news10 else "none"),
         ])
+
+    def live_news_signals(self, existing_syms):
+        """Spot live >=2% movers driven by fresh (<36h) brokerage rating changes or external news."""
+        import re
+        try:
+            mv = self.n.fo_movers()
+        except RuntimeError:
+            return []
+        stamp = self.now.strftime("%d-%b-%Y")
+        if not mv.get("time") or not mv["time"].startswith(stamp):
+            return []
+        try:
+            oi_map = (self.n.live_oi_spurts() or {}).get("data", {})
+        except RuntimeError:
+            oi_map = {}
+
+        prev_td = self.prev_trading_day(self.today)
+        fresh_tags = {
+            self.today.strftime("%d %b"),
+            (self.today - dt.timedelta(days=1)).strftime("%d %b"),
+            prev_td.strftime("%d %b"),
+        }
+        cands = []
+        for r in (mv.get("gainers", [])[:8] + mv.get("losers", [])[:8]):
+            s = r["sym"]
+            if s in existing_syms or s not in self.stocks or abs(r["chg"]) < 0.02:
+                continue
+            x = self.stocks[s]
+            if len(x["bars"]) < 30 or any(A.is_split_bar(b) for b in x["bars"][-10:]):
+                continue
+            t = A.tech(x["bars"])
+            if not t:
+                continue
+            if r["chg"] > 0.035 or (r["chg"] > 0 and t["r21"] > 0.12):
+                self.filtered_events = getattr(self, "filtered_events", []) + [
+                    f"{x['name']}: skipped BUY chase ({A.pct(r['chg'], 1)} today, {A.pct(t['r21'])} 21d)"]
+                continue
+            if r["chg"] < -0.045:
+                continue
+            heads = self.n.news_10d(x["name"], limit=5, ttl=900, symbol=s)
+            fresh = [h for h in heads if any(tag in h[:18] for tag in fresh_tags)]
+            if not fresh:
+                continue
+            try:
+                q = self.n.live_quote(s)
+            except RuntimeError:
+                q = None
+            if not q or not q.get("last") or not (q.get("time") or "").startswith(stamp):
+                q = {"last": r["ltp"], "chg": r["chg"], "open": None, "prev": None, "time": mv["time"]}
+            if q["chg"] > 0.035 or q["chg"] < -0.045:
+                continue
+            ctx_since = self.now - dt.timedelta(days=10)
+            anns10 = [a for a in x["anns"] if (parse_date(a.get("an_dt")) or dt.datetime.min) >= ctx_since and not A.is_routine(a.get("desc"))]
+            dossier = self.stock_dossier(s, anns10, fresh, oi_map, live_q=q)
+            cands.append({"id": s, "sym": s, "q": q, "fresh": fresh, "oi": oi_map.get(s), "dossier": dossier})
+
+        if not cands:
+            return []
+        judged = llm.judge_dossiers([{"id": c["id"], "text": c["dossier"]} for c in cands])
+        bear_kw = re.compile(r"\b(downgrad\w*|cuts?\s+target|reduces?\s+target|slashed\s+target|sell\s+rating|underperform)\b", re.I)
+        bull_kw = re.compile(r"\b(upgrad\w*|raises?\s+target|hikes?\s+target|top\s+picks?|buy\s+rating|outperform)\b", re.I)
+        out = []
+        for c in cands:
+            s, q, fresh = c["sym"], c["q"], c["fresh"]
+            chg = q["chg"]
+            is_up = chg >= 0.02
+            j = judged.get(s, {})
+            if j:
+                if not j.get("material"):
+                    continue
+                if is_up and j.get("verdict") != "bullish":
+                    continue
+                if not is_up and j.get("verdict") != "bearish":
+                    continue
+            else:
+                joined = " | ".join(fresh)
+                if is_up and not bull_kw.search(joined):
+                    continue
+                if not is_up and not bear_kw.search(joined):
+                    continue
+            x = self.stocks[s]
+            t = A.tech(x["bars"])
+            if not t:
+                continue
+            doi = c["oi"]["doi"] if c["oi"] and c["oi"].get("doi") is not None else None
+            qf = A.quarter_facts(x["filings"][:5]) or {}
+            if not is_up and qf.get("strong_qtr") and (doi or 0) < 0.05 and chg > -0.04:
+                continue
+            if is_up:
+                sig = "STRONG BUY" if (chg >= 0.04 or (doi or 0) >= 0.05 or j.get("conviction") == "high") else "BUY"
+                kind = "news"
+            else:
+                sig = "STRONG SELL" if (chg <= -0.04 and ((doi or 0) >= 0.05 or j.get("conviction") == "high")) else "SELL"
+                kind = "news-short"
+            lv = A.levels(sig, dict(t, close=q["last"]))
+            if not lv:
+                continue
+            why_txt = j.get("line") or fresh[0]
+            out.append({
+                "signal": sig, "name": x["name"], "sym": s, **lv,
+                "kind": kind, "horizon": movers.HORIZON[kind],
+                "trigger": f"Live {A.pct(chg, 1)} + fresh news/rating",
+                "event_date": self.now.strftime("%a %d %b %Y, %H:%M"),
+                "event_kind": "Brokerage / external news",
+                "why": f"{why_txt} | {fresh[0]}",
+                "live": True, "today": chg, "oi_chg": doi,
+            })
+        return out
 
     def event_signals(self):
         since = self.news_since()
@@ -501,7 +620,7 @@ class Job:
                     f"{x['name']}: Rs.{A.inr(amt, 2)} cr is under 0.1% of market cap"
                 ]
                 continue
-            news10 = self.n.news_10d(x["name"], limit=5)
+            news10 = self.n.news_10d(x["name"], limit=5, ttl=900, symbol=s)
             dossier = self.stock_dossier(s, [row for _, row in anns10], news10, oi_map, latest_pdf=pdf)
             enriched.append({
                 "id": str(i), "sym": s, "when": when, "a": a, "sent": sent,
@@ -716,9 +835,9 @@ def telegram_text(r):
     slot = r.get("slot") or "morning"
     L = [f"📡 <b>Pre-Results Radar</b> ({SLOT_LABEL.get(slot, slot)}) | {r['generated_at']}"]
     prio_by_slot = {
-        "morning": {"results": 0, "results-short": 0, "pre-results": 1, "news": 2, "open-long": 3, "open-short": 3, "btst-buy": 4, "btst-sell": 4},
-        "open": {"results": 0, "results-short": 0, "open-long": 1, "open-short": 1, "news": 2, "pre-results": 3, "btst-buy": 4, "btst-sell": 4},
-        "btst": {"btst-buy": 0, "btst-sell": 0, "results": 1, "results-short": 1, "pre-results": 2, "news": 3, "open-long": 4, "open-short": 4},
+        "morning": {"results": 0, "results-short": 0, "pre-results": 1, "news": 2, "news-short": 2, "open-long": 3, "open-short": 3, "btst-buy": 4, "btst-sell": 4, "btst-sell-2d": 4},
+        "open": {"results": 0, "results-short": 0, "open-long": 1, "open-short": 1, "news": 2, "news-short": 2, "pre-results": 3, "btst-buy": 4, "btst-sell": 4, "btst-sell-2d": 4},
+        "btst": {"btst-buy": 0, "btst-sell": 0, "btst-sell-2d": 0, "results": 1, "results-short": 1, "news": 2, "news-short": 2, "pre-results": 3, "open-long": 4, "open-short": 4},
     }
     prio = prio_by_slot.get(slot, prio_by_slot["morning"])
     ranked_sigs = sorted(

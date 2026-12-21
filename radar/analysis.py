@@ -124,8 +124,20 @@ AMOUNT = re.compile(
 
 
 def amount_cr(text):
+    """Extract max rupee amount in crores, ignoring share-capital/face-value/turnover/rated-debt phrases."""
     best = None
-    for num, unit in AMOUNT.findall(text or ""):
+    txt = text or ""
+    ignore_ctx = (
+        "face value", "authorised capital", "authorized capital", "paid-up", "paid up",
+        "issued capital", "share capital", "net worth", "networth", "annual turnover",
+        "turnover of the company", "bank facilities", "credit facilities", "credit rating",
+        "rated ", "reaffirmed",
+    )
+    for m in AMOUNT.finditer(txt):
+        num, unit = m.group(1), m.group(2)
+        ctx = txt[max(0, m.start() - 65):min(len(txt), m.end() + 45)].lower()
+        if any(k in ctx for k in ignore_ctx):
+            continue
         try:
             v = float(num.replace(",", ""))
         except ValueError:
@@ -697,6 +709,44 @@ def quarter_label(qe_iso):
     fy = d.year + 1 if d.month > 3 else d.year
     q = {6: 1, 9: 2, 12: 3, 3: 4}.get(d.month, 0)
     return f"Q{q} FY{str(fy)[2:]}"
+
+
+def historical_results_profile(filings, bars, before_dt: dt.datetime):
+    """Point-in-time historical results-day moves & opening gaps strictly before `before_dt`."""
+    if not filings or not bars:
+        return {"n": 0, "med_move": None, "p75_move": None, "med_gap": None, "max_gap": None, "moves": []}
+    moves, gaps = [], []
+    b_adj = adjust_splits(bars)
+    before_d = before_dt.date().isoformat()
+    b_sub = [b for b in b_adj if b["d"] < before_d]
+    for q in filings:
+        try:
+            w = dt.datetime.fromisoformat(q["when"])
+        except Exception:
+            continue
+        if w >= before_dt:
+            continue
+        ri = reaction_index(b_sub, w)
+        if ri is None or ri >= len(b_sub):
+            continue
+        b = b_sub[ri]
+        if not b.get("pc") or not b.get("c") or b["pc"] <= 0:
+            continue
+        moves.append(abs(b["c"] / b["pc"] - 1.0))
+        if b.get("o") and b["o"] > 0:
+            gaps.append(abs(b["o"] / b["pc"] - 1.0))
+    if not moves:
+        return {"n": 0, "med_move": None, "p75_move": None, "med_gap": None, "max_gap": None, "moves": []}
+    ms = sorted(moves)
+    p75_idx = min(len(ms) - 1, int(0.75 * len(ms)))
+    return {
+        "n": len(moves),
+        "med_move": st.median(moves),
+        "p75_move": ms[p75_idx],
+        "med_gap": st.median(gaps) if gaps else st.median(moves) * 0.6,
+        "max_gap": max(gaps) if gaps else max(moves),
+        "moves": moves,
+    }
 
 
 def sector_relative(industry, ind_of, rets_at, date_iso):

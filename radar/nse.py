@@ -836,4 +836,62 @@ def _news_10d(self, company_name, limit=6, ttl=1800, symbol=None):
     return out
 
 
+def _brokerage_news(self, ttl=900):
+    """Fetch broad recent Indian brokerage rating/target headlines from Google News RSS."""
+    import email.utils
+    import xml.etree.ElementTree as ET
+
+    key = "gnews_brokerage_v1"
+    v = self._cache_get(key, ttl)
+    if v is not None:
+        return v
+    queries = [
+        '("upgrades" OR "downgrades" OR "target price" OR "initiates coverage" OR "raises target" OR "cuts target") (NSE OR stock OR shares) when:5d',
+        '(Jefferies OR CLSA OR Nomura OR Goldman OR "Morgan Stanley" OR Citi OR HSBC OR Motilal OR Kotak OR Nuvama OR Investec OR UBS) (Buy OR Sell OR Hold OR Outperform OR Underperform OR target) (stock OR share) when:5d',
+    ]
+    now_ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).replace(tzinfo=None)
+    cutoff = now_ist - dt.timedelta(days=5)
+    seen = {}
+    ok_any = False
+    for q in queries:
+        url = f"https://news.google.com/rss/search?q={requests.utils.quote(q)}&hl=en-IN&gl=IN&ceid=IN:en"
+        try:
+            try:
+                r = requests.get(url, headers={"User-Agent": UA}, timeout=15)
+            except requests.exceptions.ProxyError:
+                r = requests.get(url, headers={"User-Agent": UA}, timeout=15, proxies={"http": None, "https": None})
+            r.raise_for_status()
+            root = ET.fromstring(r.content)
+            ok_any = True
+        except Exception:
+            continue
+        for item in root.findall("./channel/item"):
+            title = (item.findtext("title") or "").strip()
+            tl = title.lower()
+            if not title or any(n in tl for n in _NEWS_NOISE):
+                continue
+            pub_raw = (item.findtext("pubDate") or "").strip()
+            try:
+                ts = email.utils.parsedate_to_datetime(pub_raw)
+                if ts.tzinfo:
+                    ts = ts.astimezone(dt.timezone(dt.timedelta(hours=5, minutes=30))).replace(tzinfo=None)
+            except Exception:
+                continue
+            if ts < cutoff:
+                continue
+            norm = tl.rsplit(" - ", 1)[0][:70]
+            if norm not in seen or ts > dt.datetime.fromisoformat(seen[norm]["published_dt"]):
+                seen[norm] = {
+                    "title": title,
+                    "published_dt": ts.isoformat(),
+                    "link": (item.findtext("link") or "").strip(),
+                }
+    if not ok_any:
+        return {"ok": False, "items": []}
+    out = {"ok": True, "items": sorted(seen.values(), key=lambda x: x["published_dt"], reverse=True)}
+    self._cache_put(key, out)
+    return out
+
+
 NSE.news_10d = _news_10d
+NSE.brokerage_news = _brokerage_news

@@ -7,6 +7,11 @@ from pathlib import Path
 
 import requests
 
+try:
+    from analysis import atomic_write
+except ImportError:
+    from radar.analysis import atomic_write
+
 NUM = re.compile(r"\d+(?:[.,]\d+)*")
 CACHE_FILE = Path(__file__).resolve().parent.parent / "data" / "llm_cache.json"
 PROMPT_VERSION = "v2"
@@ -53,10 +58,7 @@ def _put(key, value):
     with _lock:
         c = _load()
         c[key] = value
-        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CACHE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(c))
-        tmp.replace(CACHE_FILE)
+        atomic_write(CACHE_FILE, json.dumps(c))
 
 
 def _chat(messages, max_tokens=600, validate=None):

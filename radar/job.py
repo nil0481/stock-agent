@@ -315,10 +315,7 @@ class Job:
                 "abstain": evening_scan["abstain"],
                 "freshness": freshness,
             }
-            movers.EVENING_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp_ev = movers.EVENING_FILE.with_suffix(".tmp")
-            tmp_ev.write_text(json.dumps(ev_payload, indent=2, default=str))
-            tmp_ev.replace(movers.EVENING_FILE)
+            A.atomic_write(movers.EVENING_FILE, json.dumps(ev_payload, indent=2, default=str))
 
         elif slot == "confirm":
             self.progress("Running 09:30 Confirmation on yesterday's evening Top 5")
@@ -442,10 +439,7 @@ class Job:
             "runtime_sec": round(time.time() - t0),
             "requests": self.n.requests_made + (self.n.upstox.requests_made if self.n.upstox else 0),
         }
-        OUT.parent.mkdir(parents=True, exist_ok=True)
-        tmp = OUT.with_suffix(".tmp")
-        tmp.write_text(json.dumps(result, default=str, indent=1))
-        tmp.replace(OUT)
+        A.atomic_write(OUT, json.dumps(result, default=str, indent=1))
         self.progress(f"Done in {result['runtime_sec']}s ({result['requests']} requests)")
         return result
 

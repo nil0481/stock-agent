@@ -352,10 +352,7 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
         r["horizon"] = horizon
         r["status"] = status or ("open, working" if net_ret > 0.002 else "open, against" if net_ret < -0.002 else "open, flat")
 
-    TRACK.parent.mkdir(parents=True, exist_ok=True)
-    tmp = TRACK.with_suffix(".tmp")
-    tmp.write_text(json.dumps(log, indent=1))
-    tmp.replace(TRACK)
+    A.atomic_write(TRACK, json.dumps(log, indent=1))
 
     closed = [r for r in log if r.get("closed") and r.get("net_ret") is not None]
     summary = None
@@ -393,7 +390,7 @@ def daily_scorecard(evening_prev, confirm_rows, tracker_rows):
             "engine": p["engine"],
             "action": c.get("action") or ("ENTER" if t else "PENDING"),
             "confirm_reason": c.get("confirm_reason") or "",
-            "entry": t.get("entry") or c.get("entry"),
+            "entry": t.get("entry") or (c.get("entry") if c.get("action") == "ENTER" else None),
             "current": t.get("last") or c.get("cmp"),
             "net_ret": t.get("net_ret"),
             "excess_vs_nifty": t.get("excess_vs_nifty"),

@@ -1,7 +1,30 @@
 """Scoring, event classification, split/OI normalization, and technical features. Pure functions over NSE/Upstox data."""
 import re
 import statistics as st
+import time
 import datetime as dt
+from pathlib import Path
+
+
+def atomic_write(path: Path, text: str):
+    """Write text via .tmp sibling and .replace() with short Windows/OneDrive lock retry."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                path.write_text(text, encoding="utf-8")
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            time.sleep(0.05 * (attempt + 1))
 
 
 # ---------------------------------------------------------------- formatting
@@ -158,6 +181,8 @@ def classify(desc, text, pdf_text=""):
     d = (desc or "").lower()
     full = " ".join([d, (text or "").lower(), (pdf_text or "").lower()[:4000]])
     if any(k in d for k in ROUTINE) and not pdf_text:
+        return "neutral", 0, None
+    if ("reaffirm" in full or "reaffirmed" in full) and not any(w in full for w in ("upgrad", "downgrad", "outlook revised")):
         return "neutral", 0, None
     k = _has(RELIEF, full)
     if k:

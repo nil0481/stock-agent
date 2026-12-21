@@ -22,9 +22,9 @@ except ImportError:
     from radar.upstox import Upstox
 
 try:
-    from analysis import adjust_splits
+    from analysis import adjust_splits, atomic_write
 except ImportError:
-    from radar.analysis import adjust_splits
+    from radar.analysis import adjust_splits, atomic_write
 
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
@@ -153,10 +153,7 @@ class NSE:
             return None
 
     def _cache_put(self, key, value):
-        p = self._cache_path(key)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"t": time.time(), "v": value}))
-        tmp.replace(p)
+        atomic_write(self._cache_path(key), json.dumps({"t": time.time(), "v": value}))
 
     def _fetch(self, url, as_json=True, timeout=20):
         is_nse_api = url.startswith(BASE + "/api/")

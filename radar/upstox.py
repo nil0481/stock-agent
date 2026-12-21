@@ -10,6 +10,11 @@ from pathlib import Path
 
 import requests
 
+try:
+    from analysis import atomic_write
+except ImportError:
+    from radar.analysis import atomic_write
+
 BASE = "https://api.upstox.com/v2"
 INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 FOREVER = None
@@ -56,10 +61,7 @@ class Upstox:
         return obj["v"]
 
     def _cache_put(self, key, value):
-        p = self._cache_path(key)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"t": time.time(), "v": value}))
-        tmp.replace(p)
+        atomic_write(self._cache_path(key), json.dumps({"t": time.time(), "v": value}))
 
     def _get(self, path, params=None, timeout=20):
         r = self.s.get(BASE + path, headers=self._headers(), params=params, timeout=timeout)

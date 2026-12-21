@@ -462,10 +462,7 @@ def run_walk_forward(end_date: dt.date = None, cost_bps=DEFAULT_COST_BPS, use_30
         "portfolio_oos_gated": summarize_trades(surviving_oos),
         "policy": policy,
     }
-    DATA.mkdir(parents=True, exist_ok=True)
-    tmp = DATA / "backtest_oos.tmp"
-    tmp.write_text(json.dumps(report, indent=2, default=str))
-    tmp.replace(DATA / "backtest_oos.json")
+    A.atomic_write(DATA / "backtest_oos.json", json.dumps(report, indent=2, default=str))
     write_markdown_report(report, ROOT / "BACKTEST_REPORT.md")
     return report
 
@@ -545,6 +542,7 @@ def write_markdown_report(rep, out_path: Path):
         "## What Remains Unproven / Caveats",
         "",
         "- Backtest covers one 6-month market regime (Jun-Dec 2026); longer multi-year bear/chop regimes remain untested.",
+        "- All per-engine 95% CIs in OOS still straddle zero (n=24 to 121), and IS vs OOS regime performance differed (e.g. `overnight_catalyst` & `results_pead` were negative in Jun-Oct IS and positive in Oct-Dec OOS; `sector_laggard` had +0.17% net expectancy but -0.29% excess vs Nifty).",
         "- Overnight catalyst engine in historical backtest uses announcement text/description without full historical PDF extraction for every announcement, and without live LLM structured extraction.",
         "- Pre-results engine is demoted to `WATCH` only and never emits automated `LONG`/`SHORT` entries.",
         "- Paper-trade verification via `data/track.json` at live 09:30 confirmation prices is required before live capital deployment.",

@@ -20,7 +20,7 @@ import job
 
 PORT = int(os.getenv("PORT", "8379"))
 HOST = os.getenv("HOST", "127.0.0.1")
-RUN_AT = os.getenv("DAILY_RUN_IST", "08:45,09:30,14:00")
+RUN_AT = os.getenv("DAILY_RUN_IST", "09:30,14:45,20:30")
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 MAX_START_DELAY_SEC = 15 * 60
 MAX_AUTO_JOB_SEC = 45 * 60
@@ -97,8 +97,8 @@ def run_job(trigger, telegram=False):
 
 
 def scheduler():
-    """Runs at every time in DAILY_RUN_IST (comma separated). Runs after 09:00 are skipped on weekends
-    because they exist to confirm movers with live prices. Missed slots after sleep/shutdown are skipped."""
+    """Runs at every time in DAILY_RUN_IST (comma separated) on weekdays (Mon-Fri).
+    Missed slots after sleep/shutdown are skipped."""
     times = sorted(tuple(map(int, t.strip().split(":"))) for t in RUN_AT.split(",") if t.strip())
     while True:
         now = dt.datetime.now(IST)
@@ -106,7 +106,7 @@ def scheduler():
         for day in range(0, 4):
             for hh, mm in times:
                 t = (now + dt.timedelta(days=day)).replace(hour=hh, minute=mm, second=0, microsecond=0)
-                if t <= now or ((hh, mm) > (9, 0) and t.weekday() >= 5):
+                if t <= now or t.weekday() >= 5:
                     continue
                 cands.append(t)
         nxt = min(cands)

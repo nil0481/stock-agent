@@ -1,267 +1,405 @@
-import json
+"""Two-stage confirmation (09:30), data freshness gate, full-history zero-lookahead tracker, and daily scorecard."""
 import datetime as dt
+import json
+import os
+import statistics as st
+import time
 from pathlib import Path
 
 import analysis as A
+import engines as E
+from nse import parse_date
 
 TRACK = Path(__file__).resolve().parent.parent / "data" / "track.json"
-CONFIRM_UP = 0.02
-CONFIRM_DN = -0.03
+EVENING_FILE = Path(__file__).resolve().parent.parent / "data" / "evening_picks.json"
+STALE_MAX_SEC = 30 * 60  # 30 minutes max staleness during market hours
+
+HORIZON = dict(E.HORIZON)
 
 
-def lean_of(fil):
-    """Direction lean from the reported quarter: acceleration (x2), profit YoY, revenue YoY."""
-    f = A.quarter_facts(fil[:5])
-    fp = A.quarter_facts(fil[1:6]) if len(fil) >= 6 else None
-    if not f:
-        return None, 0, None
-    accel = None
-    if fp and f.get("pat_yoy") is not None and fp.get("pat_yoy") is not None:
-        accel = f["pat_yoy"] - fp["pat_yoy"]
-    sc = 0
-    if accel is not None:
-        sc += 2 if accel > 0 else -2
-    for k in ("pat_yoy", "rev_yoy"):
-        if f.get(k) is not None:
-            sc += 1 if f[k] > 0 else -1
-    if f.get("loss"):
-        sc -= 2
-    return f, sc, accel
+def check_freshness(now_dt: dt.datetime, live_quotes=None, live_oi=None, prev_bhav=None, ann_age_sec=None, require_live=False):
+    """Gate live confirmation / BTST decisions on data freshness (<30 min in market hours + bhavcopy present)."""
+    reasons = []
+    in_mkt = dt.time(9, 15) <= now_dt.time() <= dt.time(15, 30) and now_dt.weekday() < 5
+    if prev_bhav is not None and len(prev_bhav) == 0:
+        reasons.append("prior-session F&O bhavcopy missing")
+    if ann_age_sec is not None and in_mkt and ann_age_sec > STALE_MAX_SEC:
+        reasons.append(f"announcements cache stale ({int(ann_age_sec // 60)}m > 30m)")
 
-
-def build(job):
-    """Returns (board rows, signals, set of symbols whose move is results-driven)."""
-    board, signals, results_syms = [], [], set()
-    session_date = job.today.isoformat()
-    for s, x in job.stocks.items():
-        fil, bars = x["filings"], x["bars"]
-        if not fil or len(bars) < 30:
-            continue
-        when = dt.datetime.fromisoformat(fil[0]["when"])
-        age_days = (job.now - when).days
-        if age_days > 8:
-            continue
-        ri = A.reaction_index(bars, when)
-        f, sc, accel = lean_of(fil)
-        if not f:
-            continue
-        results_syms.add(s)
-        t = A.tech(bars)
-        lean = "UP" if sc >= 2 else "DOWN" if sc <= -2 else "MIXED"
-        facts = (f"{A.quarter_label(f['qe'])}: profit {A.pct(f.get('pat_yoy'))} YoY, revenue {A.pct(f.get('rev_yoy'))} YoY"
-                 + (f", profit growth {'accelerating' if accel > 0 else 'slowing'} vs previous quarter" if accel is not None else ""))
-        row = {"sym": s, "name": x["name"], "filed": when.strftime("%a %d %b %H:%M"), "lean": lean, "facts": facts,
-               "pat_yoy": f.get("pat_yoy"), "rev_yoy": f.get("rev_yoy")}
-        if ri is None:
-            q = None
-            try:
-                q = job.n.live_quote(s)
-            except RuntimeError:
-                pass
-            live = q and q.get("open") and q.get("time", "").startswith(job.now.strftime("%d-%b-%Y"))
-            row.update(stage="fresh", live_chg=q["chg"] if live else None,
-                       gap=(q["open"] / q["prev"] - 1) if live and q.get("prev") else None)
-            sig, why = None, None
-            if live:
-                c = q["chg"]
-                if c >= CONFIRM_UP:
-                    sig = "STRONG BUY" if c >= .05 and lean != "DOWN" else "BUY"
-                    why = (f"Results reaction confirmed up ({A.pct(c, 1)} today). Backtest (May-Nov 2026): "
-                           f"results +2% open gained +0.9% to +1.0% over 3 sessions (59-65% win, >40% top-10 gainer).")
-                elif c <= CONFIRM_DN:
-                    sig = "STRONG SELL" if c <= -.05 and lean != "UP" else "SELL"
-                    why = (f"Results reaction confirmed down ({A.pct(c, 1)} today). Backtest (May-Nov 2026): "
-                           f"-3% drops fell further intraday (62-74% top-10 loser; 1-session exit).")
-                row["status"] = "confirmed " + ("up" if c >= CONFIRM_UP else "down") if sig else f"no confirmation yet ({A.pct(c, 1)})"
-            else:
-                row["status"] = "reacts next session"
-                sig = {"UP": "WATCH UP", "DOWN": "WATCH DOWN"}.get(lean)
-                why = (f"Fresh results, market has not reacted yet. Lean {lean.lower()} from the numbers; "
-                       f"confirm with +2% move up (or -3% down) after 9:15.")
-            if sig:
-                price = q["last"] if live else (t["close"] if t else None)
-                tt = dict(t, close=price) if t and price else t
-                lv = A.levels(sig.replace("WATCH UP", "BUY").replace("WATCH DOWN", "SELL"), tt)
-                if lv:
-                    kind = "results-short" if "SELL" in sig else "results"
-                    signals.append({"signal": sig, "name": x["name"], "sym": s, **lv, "kind": kind,
-                                    "horizon": HORIZON[kind],
-                                    "trigger": f"Results filed {when:%d %b %H:%M}", "event_date": f"{when:%a %d %b %Y, %H:%M}",
-                                    "event_kind": "Results", "why": f"{facts}. {why}",
-                                    "live": bool(live), "today": q["chg"] if live else None})
+    if require_live or in_mkt:
+        now_epoch = time.time()
+        if not live_quotes:
+            reasons.append("live quotes unavailable")
         else:
-            r1 = A.chain_ret(bars, ri, 1)
-            since = A.chain_ret(bars, ri, len(bars) - ri)
-            sessions = len(bars) - ri
-            row.update(stage="reacted", r1=r1, since=since, sessions=sessions,
-                       status=f"day 1 {A.pct(r1, 1)}, {A.pct(since, 1)} over {sessions} session(s)")
-        board.append(row)
-    board.sort(key=lambda r: (r["stage"] != "fresh", -abs(r.get("live_chg") or r.get("r1") or 0)))
-    return board, signals, results_syms
+            ages = []
+            for q in live_quotes.values():
+                if not q:
+                    continue
+                if q.get("fetched_at"):
+                    ages.append(now_epoch - q["fetched_at"])
+                qt = parse_date(q.get("time"))
+                if qt:
+                    ages.append(abs((now_dt - qt).total_seconds()))
+            if not ages:
+                reasons.append("quote timestamps missing")
+            elif max(ages) > STALE_MAX_SEC:
+                reasons.append(f"quotes stale ({int(max(ages) // 60)}m > 30m)")
+        if live_oi is not None and isinstance(live_oi, dict) and live_oi.get("time"):
+            ot = parse_date(live_oi.get("time"))
+            if ot and abs((now_dt - ot).total_seconds()) > STALE_MAX_SEC:
+                reasons.append(f"live OI stale ({int(abs((now_dt - ot).total_seconds()) // 60)}m > 30m)")
+
+    return {"stale": bool(reasons), "reasons": reasons}
 
 
-HORIZON = {
-    "news": 2,
-    "news-short": 1,
-    "news (old rules)": 2,
-    "results": 3,
-    "results-short": 1,
-    "open-long": 3,
-    "open-short": 1,
-    "btst-buy": 3,
-    "btst-sell": 3,
-    "btst-sell-2d": 2,
-    "pre-results": 5,
-}
+def confirm_picks(
+    job,
+    evening_picks,
+    live_quotes,
+    live_oi_map,
+    prev_bhav,
+    now_dt: dt.datetime,
+    ann_age_sec=None,
+):
+    """Stage B (09:30 confirmation): evaluate each evening pick with gap, open/VWAP, volume pace, OI, and freshness gate.
+    Returns (confirmed_rows, freshness_status). Entry price is confirmation-time price, NEVER prior close."""
+    fresh = check_freshness(
+        now_dt,
+        live_quotes={p["sym"]: live_quotes.get(p["sym"]) for p in evening_picks if live_quotes.get(p["sym"])},
+        live_oi=live_oi_map,
+        prev_bhav=prev_bhav,
+        ann_age_sec=ann_age_sec,
+        require_live=True,
+    )
+    elapsed_min = max(15.0, (now_dt - dt.datetime.combine(now_dt.date(), dt.time(9, 15))).total_seconds() / 60.0)
+    expected_vol_frac = min(1.0, max(0.03, elapsed_min / 375.0))
+    oi_data = (live_oi_map or {}).get("data", {}) if isinstance(live_oi_map, dict) else {}
+
+    out = []
+    for p in evening_picks:
+        s = p["sym"]
+        row = dict(p)
+        if fresh["stale"]:
+            row.update(
+                action="WAIT",
+                stale=True,
+                confirm_reason="STALE: " + "; ".join(fresh["reasons"]) + " (no ENTER emitted)",
+                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
+            )
+            out.append(row)
+            continue
+
+        q = (live_quotes or {}).get(s)
+        if not q or not q.get("last") or not q.get("open") or not q.get("prev"):
+            row.update(
+                action="WAIT",
+                stale=True,
+                confirm_reason="STALE: live quote fields incomplete (no ENTER emitted)",
+                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
+            )
+            out.append(row)
+            continue
+
+        last = q["last"]
+        opn = q["open"]
+        prev = q["prev"]
+        vwap = q.get("vwap")
+        gap = opn / prev - 1.0
+        chg = last / prev - 1.0
+        is_long = p["direction"] == "LONG"
+
+        bars = job.stocks.get(s, {}).get("bars") or []
+        avg20_vol = (sum(b.get("v") or 0 for b in bars[-20:]) / min(20, len(bars))) if bars else 0
+        vol_pace = None
+        if q.get("vol") is not None and avg20_vol > 0:
+            vol_pace = q["vol"] / (avg20_vol * expected_vol_frac)
+
+        oi_rec = oi_data.get(s) or {}
+        live_doi = oi_rec.get("doi")
+
+        # DROP checks
+        drop_why = None
+        if (is_long and gap <= -0.04) or (not is_long and gap >= 0.04):
+            drop_why = f"adverse opening gap {A.pct(gap, 1)}"
+        elif (is_long and chg >= 0.05) or (not is_long and chg <= -0.05):
+            drop_why = f"already spiked {A.pct(chg, 1)}, avoid chasing"
+        elif is_long and chg <= -0.015 and last < opn and (vwap is None or last < vwap):
+            drop_why = f"failed below open & VWAP ({A.pct(chg, 1)})"
+        elif not is_long and chg >= 0.015 and last > opn and (vwap is None or last > vwap):
+            drop_why = f"squeezed above open & VWAP ({A.pct(chg, 1)})"
+
+        if drop_why:
+            row.update(
+                action="DROP",
+                stale=False,
+                gap=gap,
+                live_chg=chg,
+                vwap=vwap,
+                vol_pace=vol_pace,
+                live_oi_doi=live_doi,
+                confirm_reason=drop_why,
+                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
+            )
+            out.append(row)
+            continue
+
+        # ENTER checks
+        vwap_ok = (vwap is None) or (last >= vwap * 0.997 if is_long else last <= vwap * 1.003)
+        open_ok = (last >= opn * 0.997 and chg >= 0.002) if is_long else (last <= opn * 1.003 and chg <= -0.002)
+        pace_ok = (vol_pace is None) or (vol_pace >= 0.70)
+
+        if open_ok and vwap_ok and pace_ok:
+            atr_val = (A.tech(bars) or {}).get("atr") or max(0.01 * last, abs(p["entry"] - p["stop"]) / 1.5)
+            lv = A.trade_levels(p["direction"], last, atr_val, engine=p["engine"], horizon=p.get("horizon") or 3)
+            row.update(
+                **(lv or {}),
+                action="ENTER",
+                stale=False,
+                entry_time=now_dt.strftime("%H:%M"),
+                entry_date=now_dt.date().isoformat(),
+                gap=gap,
+                live_chg=chg,
+                vwap=vwap,
+                vol_pace=vol_pace,
+                live_oi_doi=live_doi,
+                source_quote=q.get("source"),
+                confirm_reason=(
+                    f"Confirmed {p['direction']} at {A.inr(last, 2)} (gap {A.pct(gap, 1)}, "
+                    f"{'above' if is_long else 'below'} open/VWAP"
+                    + (f", vol pace {vol_pace:.1f}x" if vol_pace is not None else "")
+                    + (f", OI {A.pct(live_doi)}" if live_doi is not None else "")
+                    + ")"
+                ),
+                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
+            )
+        else:
+            why_wait = []
+            if not open_ok:
+                why_wait.append(f"price {A.pct(chg, 1)} vs open")
+            if not vwap_ok:
+                why_wait.append("wrong side of VWAP")
+            if not pace_ok:
+                why_wait.append(f"low volume pace ({vol_pace:.1f}x)")
+            row.update(
+                action="WAIT",
+                stale=False,
+                gap=gap,
+                live_chg=chg,
+                vwap=vwap,
+                vol_pace=vol_pace,
+                live_oi_doi=live_doi,
+                confirm_reason="WAIT: " + ", ".join(why_wait),
+                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
+            )
+        out.append(row)
+    return out, fresh
 
 
-def _is_up(sig):
-    return "BUY" in sig or sig == "WATCH UP"
+def _intraday_after_entry(job, sym, entry_date, entry_time):
+    """Fetch intraday bars strictly AFTER `entry_time` on `entry_date` (returns [] if unavailable)."""
+    u = getattr(getattr(job, "n", None), "upstox", None)
+    if not u:
+        return []
+    try:
+        if entry_date == job.today.isoformat():
+            bars = u.intraday_candles(sym, interval="1minute")
+        else:
+            d0 = dt.date.fromisoformat(entry_date)
+            bars = u.hist_30m(sym, d0, d0)
+        return [b for b in bars if b.get("d") == entry_date and b.get("hm", "") > entry_time]
+    except Exception:
+        return []
 
 
-def track(job, signals):
-    """Log every signal, then follow it bar by bar: target hit, stopped out, or closed at its holding period.
-    Stops are checked before targets on the same day (conservative)."""
+def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
+    """Log confirmed ENTER / BTST picks at confirmation-time price.
+    - Preserves FULL history (no 21-day truncation).
+    - Dedupes by (sym, engine, entry_date).
+    - Zero intraday lookahead: on entry_date, checks stop/target ONLY on intraday bars strictly after entry_time.
+    - Reports net P&L (after futures round-trip cost) and excess vs Nifty 50.
+    """
     try:
         log = json.loads(TRACK.read_text())
     except Exception:
         log = []
+
+    cost_bps = float(os.getenv("FUTURES_COST_BPS", "15"))
+    cost_rt = cost_bps / 10000.0
     today = job.today.isoformat()
-    have = {(r["sym"], r["signal"], r["event_date"]) for r in log}
-    for s in signals:
-        key = (s["sym"], s["signal"], s.get("event_date") or today)
-        if key in have or not s.get("entry") or s["signal"].startswith("WATCH"):
+    have = {(r["sym"], r.get("engine") or r.get("kind"), r.get("entry_date") or (r.get("first_seen") or "")[:10]) for r in log}
+
+    for s in confirmed_signals:
+        action = s.get("action", "ENTER")
+        if action != "ENTER" or not s.get("entry"):
             continue
-        log.append({"sym": s["sym"], "name": s["name"], "signal": s["signal"], "event_date": key[2],
-                    "kind": s.get("kind", "news"), "first_seen": job.now.strftime("%Y-%m-%d %H:%M"),
-                    "entry": s["entry"], "target": s.get("target"), "stop": s.get("stop")})
-    cutoff = (job.today - dt.timedelta(days=21)).isoformat()
-    log = [r for r in log if r["first_seen"][:10] >= cutoff]
+        eng = s.get("engine") or s.get("kind") or "unknown"
+        edate = s.get("entry_date") or today
+        key = (s["sym"], eng, edate)
+        if key in have:
+            continue
+        have.add(key)
+        direction = s.get("direction") or ("LONG" if "BUY" in (s.get("signal") or "") else "SHORT")
+        log.append({
+            "sym": s["sym"],
+            "name": s.get("name", s["sym"]),
+            "direction": direction,
+            "engine": eng,
+            "entry_date": edate,
+            "entry_time": s.get("entry_time") or job.now.strftime("%H:%M"),
+            "first_seen": s.get("confirm_time") or job.now.strftime("%Y-%m-%d %H:%M"),
+            "entry": s["entry"],
+            "target": s.get("target"),
+            "stop": s.get("stop"),
+            "horizon": s.get("horizon") or HORIZON.get(eng, 3),
+            "cost_bps": cost_bps,
+            "catalyst": s.get("catalyst") or s.get("why") or "",
+        })
+
+    nifty_map = {b["d"]: b for b in (nifty_bars or [])}
+    live_nifty = None
+    try:
+        live_nifty = job.n.live_nifty()
+    except Exception:
+        live_nifty = None
+
     for r in log:
         if r.get("closed"):
             continue
-        bars = list(job.stocks.get(r["sym"], {}).get("bars") or [])
-        q = None
-        try:
-            q = job.n.live_quote(r["sym"], ttl=120)
-        except RuntimeError:
-            pass
-        if q and q.get("last") and q.get("high") and (q.get("time") or "").startswith(job.now.strftime("%d-%b-%Y")) \
-                and (not bars or bars[-1]["d"] < today):
-            bars.append({"d": today, "o": q.get("open"), "h": q["high"], "l": q["low"], "c": q["last"], "live": True})
-        seen = dt.datetime.strptime(r["first_seen"], "%Y-%m-%d %H:%M")
-        after = [b for b in bars if b["d"] > seen.date().isoformat()
-                 or (b["d"] == seen.date().isoformat() and seen.time() < dt.time(15, 30))]
-        up = _is_up(r["signal"])
-        horizon = HORIZON.get(r["kind"], 3)
-        exit_px, status, used = None, None, len(after)
-        for k, b in enumerate(after):
-            o = b.get("o")
-            first_day = k == 0 and b["d"] == seen.date().isoformat() and seen.time() >= dt.time(9, 15)
-            hit_stop = r.get("stop") and (b["l"] <= r["stop"] if up else b["h"] >= r["stop"])
-            hit_tgt = r.get("target") and (b["h"] >= r["target"] if up else b["l"] <= r["target"])
-            if hit_stop:
-                gap_through = o and not first_day and (o <= r["stop"] if up else o >= r["stop"])
-                exit_px, status = (o, "stopped (gapped through, exit at open)") if gap_through else (r["stop"], "stopped")
-            elif hit_tgt:
-                gap_through = o and not first_day and (o >= r["target"] if up else o <= r["target"])
-                exit_px, status = (o, "target hit (gapped through, exit at open)") if gap_through else (r["target"], "target hit")
-            elif k + 1 >= horizon and not b.get("live"):
-                exit_px, status = b["c"], "closed at horizon"
-            if status:
-                r.update(closed=b["d"], exit=exit_px)
-                used = k + 1
-                break
-        last = exit_px or (after[-1]["c"] if after else (q or {}).get("last") or (bars[-1]["c"] if bars else None))
+        sym = r["sym"]
+        edate = r.get("entry_date") or (r.get("first_seen") or "")[:10]
+        etime = r.get("entry_time") or (r.get("first_seen") or "09:30")[11:16]
+        is_long = (r.get("direction") or ("LONG" if "BUY" in (r.get("signal") or "") else "SHORT")) == "LONG"
+        horizon = r.get("horizon") or HORIZON.get(r.get("engine") or r.get("kind"), 3)
+
+        bars = list(job.stocks.get(sym, {}).get("bars") or [])
+        q = (live_quotes or {}).get(sym)
+        if q is None:
+            try:
+                q = job.n.live_quote(sym, ttl=120)
+            except Exception:
+                q = None
+        if q and q.get("last") and (q.get("time") or "").startswith(job.now.strftime("%d-%b-%Y")) and (not bars or bars[-1]["d"] < today):
+            bars.append({"d": today, "o": q.get("open"), "h": q.get("high") or q["last"], "l": q.get("low") or q["last"], "c": q["last"], "live": True})
+
+        exit_px, exit_d, status, used = None, None, None, 0
+        # Day 0: ONLY evaluate stop/target using intraday bars strictly AFTER `entry_time` (no pre-entry lookahead!)
+        d0_bars = [b for b in bars if b["d"] == edate]
+        if d0_bars:
+            used = 1
+            intra = _intraday_after_entry(job, sym, edate, etime)
+            for ib in intra:
+                hit_stop = r.get("stop") and (ib["l"] <= r["stop"] if is_long else ib["h"] >= r["stop"])
+                hit_tgt = r.get("target") and (ib["h"] >= r["target"] if is_long else ib["l"] <= r["target"])
+                if hit_stop:
+                    exit_px, exit_d, status = r["stop"], edate, "stopped (intraday)"
+                    break
+                if hit_tgt:
+                    exit_px, exit_d, status = r["target"], edate, "target hit (intraday)"
+                    break
+
+        # Subsequent sessions strictly AFTER `edate`
+        if not status:
+            after = [b for b in bars if b["d"] > edate]
+            for k, b in enumerate(after):
+                used = (1 if d0_bars else 0) + k + 1
+                o = b.get("o")
+                hit_stop = r.get("stop") and (b["l"] <= r["stop"] if is_long else b["h"] >= r["stop"])
+                hit_tgt = r.get("target") and (b["h"] >= r["target"] if is_long else b["l"] <= r["target"])
+                if hit_stop:
+                    gap_through = o and (o <= r["stop"] if is_long else o >= r["stop"])
+                    exit_px = o if gap_through else r["stop"]
+                    exit_d, status = b["d"], "stopped (gapped through)" if gap_through else "stopped"
+                    break
+                if hit_tgt:
+                    gap_through = o and (o >= r["target"] if is_long else o <= r["target"])
+                    exit_px = o if gap_through else r["target"]
+                    exit_d, status = b["d"], "target hit (gapped through)" if gap_through else "target hit"
+                    break
+                if used >= horizon and not b.get("live"):
+                    exit_px, exit_d, status = b["c"], b["d"], "closed at horizon"
+                    break
+
+        if status:
+            r.update(closed=exit_d, exit=exit_px)
+
+        last = exit_px or (q.get("last") if q and q.get("last") else None) or (bars[-1]["c"] if bars else None)
         if not last:
             continue
-        r["last"] = last
-        r["ret"] = last / r["entry"] - 1
-        r["with_signal"] = r["ret"] if up else -r["ret"]
+        raw_ret = (last / r["entry"] - 1.0) if is_long else -(last / r["entry"] - 1.0)
+        net_ret = raw_ret - cost_rt
+
+        # Benchmark Nifty return from edate..exit_or_latest
+        end_d = exit_d or (bars[-1]["d"] if bars else today)
+        nifty_ret = None
+        if nifty_map:
+            n_dates = sorted(d for d in nifty_map if edate < d <= end_d)
+            nr = 1.0
+            for nd in n_dates:
+                nb = nifty_map[nd]
+                if nb.get("pc"):
+                    nr *= nb["c"] / nb["pc"]
+            if not exit_d and live_nifty and live_nifty.get("chg") is not None and end_d == today and today not in nifty_map:
+                nr *= (1.0 + live_nifty["chg"])
+            nifty_ret = (nr - 1.0) if is_long else -(nr - 1.0)
+
+        r["last"] = round(last, 2)
+        r["ret"] = last / r["entry"] - 1.0
+        r["with_signal"] = raw_ret
+        r["net_ret"] = net_ret
+        r["nifty_ret"] = nifty_ret
+        r["excess_vs_nifty"] = (net_ret - nifty_ret) if nifty_ret is not None else None
         r["sessions"] = used
         r["horizon"] = horizon
-        r["status"] = status or ("open, working" if r["with_signal"] > 0.002 else "open, against" if r["with_signal"] < -0.002 else "open, flat")
+        r["status"] = status or ("open, working" if net_ret > 0.002 else "open, against" if net_ret < -0.002 else "open, flat")
+
     TRACK.parent.mkdir(parents=True, exist_ok=True)
-    TRACK.write_text(json.dumps(log, indent=1))
-    closed = [r for r in log if r.get("closed") and r.get("with_signal") is not None]
+    tmp = TRACK.with_suffix(".tmp")
+    tmp.write_text(json.dumps(log, indent=1))
+    tmp.replace(TRACK)
+
+    closed = [r for r in log if r.get("closed") and r.get("net_ret") is not None]
     summary = None
     if closed:
-        summary = {"n": len(closed), "working": sum(r["with_signal"] > 0 for r in closed) / len(closed),
-                   "avg": sum(r["with_signal"] for r in closed) / len(closed),
-                   "open": sum(1 for r in log if not r.get("closed"))}
-    return sorted(log, key=lambda r: r["first_seen"], reverse=True), summary
+        nets = [r["net_ret"] for r in closed]
+        exs = [r["excess_vs_nifty"] for r in closed if r.get("excess_vs_nifty") is not None]
+        summary = {
+            "n": len(closed),
+            "win_rate": sum(x > 0 for x in nets) / len(nets),
+            "avg_net": sum(nets) / len(nets),
+            "median_net": st.median(nets),
+            "excess_vs_nifty": (sum(exs) / len(exs)) if exs else None,
+            "open": sum(1 for r in log if not r.get("closed")),
+        }
+    return sorted(log, key=lambda r: r.get("first_seen", ""), reverse=True), summary
 
 
-def likely(job):
-    """Next-session 'likely big movers': stocks whose features as of the last close match buckets that the
-    day-before study (radar/daystudy.py) found 2x+ more likely to finish among the top-10 gainers or losers.
-    Direction is only given where the evidence has one (results lean, negative news)."""
-    path = TRACK.parent / "daystudy.json"
-    if not path.exists():
-        return []
-    st = json.loads(path.read_text())
-    B, base = st["buckets"], st["base"]["top10"] + st["base"]["bot10"]
-    prob = {k: v["top10"] + v["bot10"] for k, v in B.items()}
-    last_d = max((x["bars"][-1]["d"] for x in job.stocks.values() if x["bars"]), default=None)
-    if not last_d:
-        return []
-    rets = {s: x["bars"][-1]["c"] / x["bars"][-1]["pc"] - 1 for s, x in job.stocks.items()
-            if x["bars"] and x["bars"][-1]["d"] == last_d and not A.is_split_bar(x["bars"][-1])}
-    med = sorted(rets.values())[len(rets) // 2] if rets else 0
-    oi = job.n.fo_oi(last_d) or {}
-    close_dt = dt.datetime.combine(dt.date.fromisoformat(last_d), dt.time(15, 30))
-    out = []
-    for s, x in job.stocks.items():
-        bars = x["bars"]
-        if len(bars) < 25 or bars[-1]["d"] != last_d or s not in rets:
-            continue
-        b, hist = bars[-1], bars[-21:-1]
-        avgv = sum(h["v"] or 0 for h in hist) / 20
-        r, volx = rets[s] - med, ((b["v"] or 0) / avgv if avgv else 0)
-        reasons, lean = [], None
-        fil = x["filings"]
-        if fil and dt.datetime.fromisoformat(fil[0]["when"]) > close_dt:
-            f, sc, _ = lean_of(fil)
-            reasons.append(("Overnight results filing", f"results filed {dt.datetime.fromisoformat(fil[0]['when']):%a %H:%M}"))
-            lean = "UP" if sc >= 2 else "DOWN" if sc <= -2 else None
-        neg = [e for e in x["events"] if e["when"] > close_dt and e["sent"] == "neg"]
-        if neg and not lean:
-            reasons.append(("Overnight news: negative (rules)", neg[0]["line"]))
-            lean = "DOWN"
-        if r >= .05:
-            reasons.append(("Today >= +5% vs market", f"{A.pct(r, 1)} vs market"))
-        if r <= -.05:
-            reasons.append(("Today <= -5% vs market", f"{A.pct(r, 1)} vs market"))
-        if volx >= 3:
-            reasons.append(("Volume >= 3x, closed up" if r > 0 else "Volume >= 3x, closed down", f"volume {volx:.1f}x"))
-        sma50 = A.sma([k["c"] for k in bars], 50)
-        raw_r = b["c"] / b["pc"] - 1
-        r5 = A.chain_ret(bars, len(bars) - 5, 5)
-        doi = None
-        if s in oi and oi[s][0] - oi[s][1] > 0:
-            doi = oi[s][1] / (oi[s][0] - oi[s][1])
-            if doi > .15:
-                reasons.append(("OI: big OI jump (+15%) any direction", f"futures OI {A.pct(doi)}"))
-            elif doi > .05 and r < -.02:
-                reasons.append(("OI: short build-up (down >2%, OI +5%)", f"short build-up, OI {A.pct(doi)}"))
-        if not lean and sma50:
-            if raw_r < -.02 and (doi or 0) > .05 and b["c"] > sma50:
-                lean = "DOWN"
-            elif raw_r < -.02 and (r5 or 0) < -.05 and b["c"] > sma50 and (doi is None or doi <= .05):
-                lean = "UP"
-        scored = [(prob[k], k, why) for k, why in reasons if k in prob]
-        if not scored:
-            continue
-        p = max(scored)[0]
-        if p < 2 * base:
-            continue
-        out.append({"sym": s, "name": x["name"], "p": p, "lift": p / base, "lean": lean or "EITHER",
-                    "why": "; ".join(w for _, _, w in sorted(scored, reverse=True)), "as_of": last_d})
-    nxt = job.next_trading_day(dt.date.fromisoformat(last_d))
-    for r in out:
-        r["for_session"] = nxt.isoformat()
-    out.sort(key=lambda r: -r["p"])
-    return out[:20]
+def daily_scorecard(evening_prev, confirm_rows, tracker_rows):
+    """Build yesterday's Top-5 scorecard: pick, 09:30 action, entry, current/exit, net P&L vs Nifty."""
+    by_sym_trk = {}
+    for r in tracker_rows:
+        key = (r["sym"], r.get("engine") or r.get("kind"))
+        if key not in by_sym_trk:
+            by_sym_trk[key] = r
+    by_sym_conf = {c["sym"]: c for c in (confirm_rows or [])}
+    rows = []
+    for p in (evening_prev or {}).get("picks", []):
+        s = p["sym"]
+        c = by_sym_conf.get(s) or {}
+        t = by_sym_trk.get((s, p["engine"])) or {}
+        rows.append({
+            "sym": s,
+            "name": p["name"],
+            "direction": p["direction"],
+            "engine": p["engine"],
+            "action": c.get("action") or ("ENTER" if t else "PENDING"),
+            "confirm_reason": c.get("confirm_reason") or "",
+            "entry": t.get("entry") or c.get("entry"),
+            "current": t.get("last") or c.get("cmp"),
+            "net_ret": t.get("net_ret"),
+            "excess_vs_nifty": t.get("excess_vs_nifty"),
+            "status": t.get("status") or c.get("action") or "pending",
+        })
+    return rows
 
 
 def themes(job, ind_of):
@@ -281,27 +419,19 @@ def themes(job, ind_of):
             if len(rs) >= 3 and ind != "Other":
                 members = [s for s, i in ind_of.items() if i == ind and s in job.stocks]
                 listed = {r["sym"] for r in rs}
-                out.append({"side": "up" if side == "gainers" else "down", "industry": ind, "time": mv["time"],
-                            "movers": [{"sym": r["sym"], "name": job.stocks.get(r["sym"], {}).get("name", r["sym"]),
-                                        "chg": r["chg"]} for r in rs],
-                            "others": [job.stocks[s]["name"] for s in members if s not in listed][:12]})
+                out.append({
+                    "side": "up" if side == "gainers" else "down",
+                    "industry": ind,
+                    "time": mv["time"],
+                    "movers": [{"sym": r["sym"], "name": job.stocks.get(r["sym"], {}).get("name", r["sym"]), "chg": r["chg"]} for r in rs],
+                    "others": [job.stocks[s]["name"] for s in members if s not in listed][:12],
+                })
     out.sort(key=lambda t: -len(t["movers"]))
     return out
 
 
-def _live_today(job, sym):
-    try:
-        q = job.n.live_quote(sym)
-    except RuntimeError:
-        return None
-    stamp = job.now.strftime("%d-%b-%Y")
-    if q and q.get("open") and q.get("last") and q.get("prev") and (q.get("time") or "").startswith(stamp):
-        return q
-    return None
-
-
 def live_movers_oi(job):
-    """During market hours: top live F&O gainers and losers enriched with live OI change %."""
+    """During market hours: top live F&O gainers and losers enriched with rollover-clean live OI change %."""
     try:
         mv = job.n.fo_movers()
     except RuntimeError:
@@ -319,287 +449,14 @@ def live_movers_oi(job):
             s = r["sym"]
             oi = oi_map.get(s)
             name = job.stocks.get(s, {}).get("name", s)
-            news_head = None
-            if idx < 3:
-                try:
-                    heads = job.n.news_10d(name, limit=1, ttl=900, symbol=s)
-                    news_head = heads[0] if heads else None
-                except Exception:
-                    news_head = None
             out.append({
                 "sym": s,
                 "name": name,
                 "chg": r["chg"],
                 "ltp": r["ltp"],
                 "oi_chg": oi["doi"] if oi else None,
-                "news": news_head,
+                "rollover": oi.get("rollover") if oi else False,
             })
         return out
 
     return {"time": mv["time"], "gainers": enrich(mv.get("gainers", [])), "losers": enrich(mv.get("losers", []))}
-
-
-def open_signals(job):
-    """09:15-09:30+ confirmed signals (backtest-confirmed across Pre-Nov & Nov-26):
-    1) Open up >= +1.5% after prior-day OI buildup > +5% -> BUY (3 sessions)
-    2) Open down <= -3% (or gap <= -3%) -> SELL (1 session intraday/close)
-    """
-    out = []
-    last_d = max((x["bars"][-1]["d"] for x in job.stocks.values() if x["bars"]), default=None)
-    today_iso = job.today.isoformat()
-    if not last_d:
-        return out
-    prev_d = last_d if last_d < today_iso else max(
-        (x["bars"][-2]["d"] for x in job.stocks.values() if len(x["bars"]) >= 2), default=None
-    )
-    oi_prev = (job.n.fo_oi(prev_d) or {}) if prev_d else {}
-    seen = set(getattr(job, "results_syms", ()))
-
-    # 1. Prior-day OI buildup > +5% + today open/live up >= +1.5%
-    oi_cands = []
-    for s, vals in oi_prev.items():
-        if s in seen or s not in job.stocks:
-            continue
-        bars = job.stocks[s]["bars"]
-        if len(bars) < 30 or A.is_split_bar(bars[-1]):
-            continue
-        prev = vals[0] - vals[1]
-        if prev > 0:
-            doi = vals[1] / prev
-            if 0.05 < doi < 0.70:
-                oi_cands.append((doi, s))
-    oi_cands.sort(reverse=True)
-    for prev_doi, s in oi_cands[:30]:
-        q = _live_today(job, s)
-        if not q:
-            continue
-        gap = q["open"] / q["prev"] - 1
-        chg = q["chg"]
-        if chg > 0.045:
-            continue  # already spiked intraday; do not chase peak
-        if not (gap >= 0.015 or (chg >= 0.02 and q["last"] >= q["open"])):
-            continue
-        x = job.stocks[s]
-        t = A.tech(x["bars"])
-        if not t or t["r21"] > 0.15:
-            continue
-        qf = A.quarter_facts(x["filings"][:5]) or {}
-        strong_qtr = qf.get("strong_qtr", False)
-        sig = "STRONG BUY" if strong_qtr else "BUY"
-        lv = A.levels(sig, dict(t, close=q["last"]))
-        if not lv:
-            continue
-        fut_oi = None
-        try:
-            fut_oi = job.n.live_futures_oi(s)
-        except RuntimeError:
-            pass
-        oi_note = f"yesterday OI {A.pct(prev_doi)}" + (f", live FUT OI {A.pct(fut_oi['doi'])}" if fut_oi and fut_oi.get("doi") is not None else "")
-        q_note = " + strong YoY/QoQ growth" if strong_qtr else ""
-        out.append({
-            "signal": sig, "name": x["name"], "sym": s, **lv,
-            "kind": "open-long", "horizon": HORIZON["open-long"],
-            "trigger": f"Open {A.pct(gap, 1)} / live {A.pct(chg, 1)} + {oi_note}{q_note}",
-            "event_date": job.now.strftime("%a %d %b %Y, %H:%M"),
-            "event_kind": "Open + OI confirmation",
-            "why": f"Prior-day OI surge ({A.pct(prev_doi)}) broke up at open ({A.pct(gap, 1)}, now {A.pct(chg, 1)}){q_note}. "
-                   f"Backtest (May-Nov 2026): {'+1.2% to +2.3% avg (56-73% win)' if strong_qtr else '+0.5% to +1.4% avg (57-61% win)'} over 3 sessions.",
-            "live": True, "today": chg, "oi_chg": fut_oi["doi"] if fut_oi else prev_doi,
-        })
-        seen.add(s)
-
-    # 2. Sharp open drop <= -3% -> SELL (1-session exit)
-    try:
-        mv = job.n.fo_movers()
-    except RuntimeError:
-        mv = {}
-    if mv.get("time", "").startswith(job.now.strftime("%d-%b-%Y")):
-        for r in mv.get("losers", []):
-            s = r["sym"]
-            if s in seen or s not in job.stocks or r["chg"] > -0.03:
-                continue
-            q = _live_today(job, s)
-            if not q:
-                continue
-            bars = job.stocks[s]["bars"]
-            if any(A.is_split_bar(b) for b in bars[-15:]):
-                continue
-            gap = q["open"] / q["prev"] - 1
-            chg = q["chg"]
-            if not (q["last"] <= q["open"] * 1.01):
-                continue
-            x = job.stocks[s]
-            t = A.tech(bars)
-            if not t:
-                continue
-            fut_oi = None
-            try:
-                fut_oi = job.n.live_futures_oi(s)
-            except RuntimeError:
-                pass
-            fdoi = fut_oi.get("doi") if fut_oi else None
-            if not (gap <= -0.03 or (chg <= -0.03 and (fdoi or 0) >= 0.05)):
-                continue
-            qf = A.quarter_facts(x["filings"][:5]) or {}
-            if qf.get("strong_qtr") and (fdoi or 0) < 0.05:
-                continue  # backtest: strong YoY+QoQ growers bounce on -3% drops unless OI shorts pile in
-            sig = "STRONG SELL" if chg <= -0.04 and (fdoi or 0) > 0.05 else "SELL"
-            lv = A.levels(sig, dict(t, close=q["last"]))
-            if not lv:
-                continue
-            oi_note = f", live FUT OI {A.pct(fdoi)}" if fdoi is not None else ""
-            out.append({
-                "signal": sig, "name": x["name"], "sym": s, **lv,
-                "kind": "open-short", "horizon": HORIZON["open-short"],
-                "trigger": f"Gap {A.pct(gap, 1)}, live {A.pct(chg, 1)}{oi_note}",
-                "event_date": job.now.strftime("%a %d %b %Y, %H:%M"),
-                "event_kind": "Open breakdown (-3%+)",
-                "why": f"Weak open/morning sell-off ({A.pct(chg, 1)}{oi_note}). Backtest (May-Nov 2026): "
-                       f"-3% opens fell further intraday (62-74% top-10 loser; exit at close/target).",
-                "live": True, "today": chg, "oi_chg": fdoi,
-            })
-            seen.add(s)
-    return out
-
-
-def _btst_eval(job, x, s, r1, r5, sma50, price, t, doi, live, when_label, prev_doi=None):
-    """Evaluate confirmed 15:00 BTST / BT-Sell rules with quarterly YoY+QoQ filter."""
-    if not sma50 or not t or r1 >= -0.02:
-        return None
-    qf = A.quarter_facts(x["filings"][:5]) or {}
-    strong_qtr = qf.get("strong_qtr", False)
-    tt = dict(t, close=price)
-    if doi is not None and doi > 0.05 and not strong_qtr:
-        if price > sma50:
-            sig = "STRONG SELL" if (prev_doi is not None and prev_doi > 0.10) else "SELL"
-            lv = A.levels(sig, tt)
-            if lv:
-                oi_note = f"{A.pct(doi)} OI" + (f" (after {A.pct(prev_doi)} prev)" if prev_doi and prev_doi > 0.05 else "")
-                return {
-                    "signal": sig, "name": x["name"], "sym": s, **lv,
-                    "kind": "btst-sell", "horizon": HORIZON["btst-sell"],
-                    "trigger": f"{A.pct(r1, 1)} today, FUT OI {A.pct(doi)}, above 50-DMA (no strong qtr)",
-                    "event_date": when_label, "event_kind": "BT-Sell (short buildup)",
-                    "why": f"Fresh short buildup ({oi_note}) on {A.pct(r1, 1)} drop above 50-DMA without strong YoY+QoQ growth. "
-                           f"Backtest (May-Nov 2026): +2.2% to +2.8% over 3 sessions (68-77% win).",
-                    "live": live, "today": r1, "oi_chg": doi,
-                }
-        elif prev_doi is not None and prev_doi > 0.10:
-            sig = "STRONG SELL" if r1 <= -0.04 else "SELL"
-            lv = A.levels(sig, tt)
-            if lv:
-                return {
-                    "signal": sig, "name": x["name"], "sym": s, **lv,
-                    "kind": "btst-sell-2d", "horizon": HORIZON["btst-sell-2d"],
-                    "trigger": f"{A.pct(r1, 1)} today, FUT OI {A.pct(doi)} after {A.pct(prev_doi)} prev OI",
-                    "event_date": when_label, "event_kind": "2-day OI short breakdown",
-                    "why": f"2-day consecutive OI surge ({A.pct(prev_doi)} prev -> {A.pct(doi)} live) on {A.pct(r1, 1)} drop without strong YoY+QoQ growth. "
-                           f"Backtest: +1.46% avg over 2 sessions (65.2% win).",
-                    "live": live, "today": r1, "oi_chg": doi,
-                }
-    if price > sma50 and r5 is not None and r5 < -0.05 and (doi is None or doi <= 0.05):
-        sig = "STRONG BUY" if strong_qtr else "BUY"
-        lv = A.levels(sig, tt)
-        if lv:
-            q_note = " + strong YoY/QoQ growth" if strong_qtr else ""
-            return {
-                "signal": sig, "name": x["name"], "sym": s, **lv,
-                "kind": "btst-buy", "horizon": HORIZON["btst-buy"],
-                "trigger": f"5d {A.pct(r5, 1)}, today {A.pct(r1, 1)}, above 50-DMA{q_note}",
-                "event_date": when_label, "event_kind": "BTST (uptrend pullback)",
-                "why": f"Deep 5-day pullback ({A.pct(r5, 1)}) above 50-DMA without short buildup{q_note}. "
-                       f"Backtest (May-Nov 2026): +0.4% to +1.5% over 3 sessions (53-86% win).",
-                "live": live, "today": r1, "oi_chg": doi,
-            }
-    return None
-
-
-def _doi_from_bhav(vals):
-    if vals and vals[0] > vals[1] > -vals[0] and vals[0] - vals[1] > 0:
-        return vals[1] / (vals[0] - vals[1])
-    return None
-
-
-def btst_signals(job):
-    """15:00 pre-close BTST / BT-Sell signals (backtest-confirmed across Pre-Nov & Nov-26):
-    1) Fresh short buildup above 50-DMA without strong YoY+QoQ growth -> SELL (3 sessions)
-    2) 2-day consecutive OI short breakdown (prev OI >+10%, today <=-2% + OI >+5%) -> SELL (2 sessions)
-    3) Deep pullback in uptrend without short buildup -> BUY / STRONG BUY (3 sessions)
-    """
-    out = []
-    today_iso = job.today.isoformat()
-    last_d = max((x["bars"][-1]["d"] for x in job.stocks.values() if x["bars"]), default=None)
-    eod_ready = last_d == today_iso and bool(job.n.fo_oi(today_iso))
-    prev_d = None
-    if eod_ready:
-        prev_d = max((x["bars"][-2]["d"] for x in job.stocks.values() if len(x["bars"]) >= 2), default=None)
-    elif last_d:
-        prev_d = last_d if last_d < today_iso else max(
-            (x["bars"][-2]["d"] for x in job.stocks.values() if len(x["bars"]) >= 2), default=None
-        )
-    oi_prev = (job.n.fo_oi(prev_d) or {}) if prev_d else {}
-
-    if eod_ready:
-        oi_today = job.n.fo_oi(today_iso)
-        for s, x in job.stocks.items():
-            bars = x["bars"]
-            if len(bars) < 51 or bars[-1]["d"] != today_iso or A.is_split_bar(bars[-1]):
-                continue
-            b = bars[-1]
-            sma50 = A.sma([k["c"] for k in bars], 50)
-            r1 = b["c"] / b["pc"] - 1
-            r5 = A.chain_ret(bars, len(bars) - 5, 5)
-            doi = _doi_from_bhav(oi_today.get(s))
-            pdoi = _doi_from_bhav(oi_prev.get(s))
-            sig = _btst_eval(job, x, s, r1, r5, sma50, b["c"], A.tech(bars), doi, False, f"{today_iso} 15:00", prev_doi=pdoi)
-            if sig:
-                out.append(sig)
-        return out
-
-    # Live 15:00 IST screening using oi-spurts + losers + pre-pullback + prev-day OI buildup candidates
-    try:
-        oi_map = (job.n.live_oi_spurts() or {}).get("data", {})
-    except RuntimeError:
-        oi_map = {}
-    try:
-        mv = job.n.fo_movers()
-    except RuntimeError:
-        mv = {}
-    losers = {r["sym"] for r in mv.get("losers", [])} if mv.get("time", "").startswith(job.now.strftime("%d-%b-%Y")) else set()
-
-    cands = set()
-    for s, x in job.stocks.items():
-        bars = x["bars"]
-        if len(bars) < 50:
-            continue
-        sma50 = A.sma([k["c"] for k in bars], 50)
-        pdoi = _doi_from_bhav(oi_prev.get(s))
-        oi_s = oi_map.get(s)
-        r4 = A.chain_ret(bars, len(bars) - 4, 4)
-        consec_oi = bool(pdoi and pdoi > 0.10 and oi_s and oi_s["doi"] >= 0.04)
-        if not consec_oi and (not sma50 or bars[-1]["c"] <= sma50 * 0.98):
-            continue
-        if (oi_s and oi_s["doi"] >= 0.04) or s in losers or (r4 is not None and r4 <= -0.03):
-            cands.add(s)
-
-    for s in sorted(cands):
-        q = _live_today(job, s)
-        if not q or q["chg"] >= -0.02:
-            continue
-        x = job.stocks[s]
-        bars = x["bars"]
-        sma50 = A.sma([k["c"] for k in bars] + [q["last"]], 50)
-        r4 = A.chain_ret(bars, len(bars) - 4, 4)
-        r5 = ((1 + (r4 or 0)) * (1 + q["chg"])) - 1 if r4 is not None else None
-        fut_oi = None
-        try:
-            fut_oi = job.n.live_futures_oi(s)
-        except RuntimeError:
-            pass
-        fdoi = fut_oi.get("doi") if fut_oi else None
-        pdoi = _doi_from_bhav(oi_prev.get(s))
-        sig = _btst_eval(job, x, s, q["chg"], r5, sma50, q["last"], A.tech(bars), fdoi, True,
-                         job.now.strftime("%a %d %b %Y, %H:%M"), prev_doi=pdoi)
-        if sig:
-            out.append(sig)
-    return out

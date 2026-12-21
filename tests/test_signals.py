@@ -60,45 +60,64 @@ class SignalAndGuardTests(unittest.TestCase):
         self.assertEqual(res["DELHIVERY"]["counterparty"], "NHAI")
         self.assertTrue(res["DELHIVERY"]["material"])
 
-    def test_telegram_text_caps_total_predictions_at_10(self):
-        sigs = [
-            {
-                "signal": "BUY", "name": f"Stock {i}", "sym": f"SYM{i}",
-                "cmp": 100.0, "target": 110.0, "stop": 95.0,
-                "kind": "open-long", "horizon": 3,
-                "event_date": "Tue 01 Dec 2026, 09:30", "event_kind": "Open + OI confirmation",
-                "why": "Confirmed breakout",
-            }
-            for i in range(8)
-        ]
-        likely = [
-            {"sym": f"LIK{i}", "name": f"Likely {i}", "p": 0.24, "lean": "EITHER",
-             "why": "futures OI +20%", "for_session": "2026-12-02", "as_of": "2026-12-01"}
-            for i in range(8)
-        ]
+    def test_telegram_text_renders_top5_format_and_no_trade(self):
+        pick = {
+            "sym": "TCS",
+            "direction": "LONG",
+            "engine": "overnight_catalyst",
+            "catalyst": "Won Rs. 2,500 cr deal",
+            "entry": 4000.0,
+            "entry_zone": [3985.0, 4015.0],
+            "stop": 3910.0,
+            "target": 4160.0,
+            "horizon": 3,
+            "prob_move": 0.62,
+            "expected_move": 0.018,
+            "invalidation": "Gap fails below VWAP",
+            "action": "ENTER",
+            "confirm_reason": "Confirmed LONG above VWAP",
+        }
         txt = job.telegram_text({
-            "generated_at": "2026-12-01 09:30 IST",
-            "slot": "open",
-            "signals": sigs,
-            "likely": likely,
+            "generated_at": "2026-12-21 09:30 IST",
+            "slot": "confirm",
+            "paper_trade": True,
+            "for_session": "2026-12-21",
+            "abstain": False,
+            "top5": [pick],
+            "scorecard": [{"sym": "TCS", "direction": "LONG", "action": "ENTER", "entry": 4000.0, "current": 4050.0, "net_ret": 0.011, "excess_vs_nifty": 0.008}],
+            "avoid": [{"sym": "INFY", "reason": "already moved +6.2% today"}],
+            "watch": [{"sym": "WIPRO", "results_date": "2026-12-24"}],
         })
-        self.assertIn("Signals (8/10 max picks)", txt)
-        self.assertIn("(2 watch picks, total cap 10", txt)
-        self.assertIn("Stock 7", txt)
-        self.assertIn("Likely 1", txt)
-        self.assertNotIn("Likely 2", txt)
+        self.assertIn("TCS LONG", txt)
+        self.assertIn("overnight_catalyst", txt)
+        self.assertIn("entry 3,985.00-4,015.00", txt)
+        self.assertIn("stop 3,910.00", txt)
+        self.assertIn("target 4,160.00", txt)
+        self.assertIn("horizon 3d", txt)
+        self.assertIn("P=62% exp +1.80%", txt)
+        self.assertIn("Yesterday's Scorecard", txt)
+        self.assertIn("Pre-Results WATCH (no BUY)", txt)
 
-    def test_slot_for_matches_new_schedule(self):
-        self.assertEqual(job.slot_for(dt.time(8, 45)), "morning")
-        self.assertEqual(job.slot_for(dt.time(9, 30)), "open")
-        self.assertEqual(job.slot_for(dt.time(14, 0)), "btst")
+        txt_abstain = job.telegram_text({
+            "generated_at": "2026-12-21 20:30 IST",
+            "slot": "evening",
+            "abstain": True,
+            "top5": [],
+        })
+        self.assertIn("NO TRADE", txt_abstain)
+
+    def test_slot_for_matches_two_stage_schedule(self):
+        self.assertEqual(job.slot_for(dt.time(8, 45)), "evening")
+        self.assertEqual(job.slot_for(dt.time(9, 30)), "confirm")
+        self.assertEqual(job.slot_for(dt.time(14, 45)), "btst")
+        self.assertEqual(job.slot_for(dt.time(20, 30)), "evening")
 
     def test_server_skips_missed_slots_and_stale_auto_telegram(self):
         t0 = dt.datetime(2026, 12, 3, 15, 0, tzinfo=server.IST)
         self.assertFalse(server.is_missed_slot(t0, t0 + dt.timedelta(minutes=1)))
         self.assertTrue(server.is_missed_slot(t0, t0 + dt.timedelta(hours=4)))
-        self.assertFalse(server.should_send_telegram("auto 14:00 IST", True, t0, t0 + dt.timedelta(hours=2)))
-        self.assertTrue(server.should_send_telegram("auto 14:00 IST", True, t0, t0 + dt.timedelta(minutes=5)))
+        self.assertFalse(server.should_send_telegram("auto 14:45 IST", True, t0, t0 + dt.timedelta(hours=2)))
+        self.assertTrue(server.should_send_telegram("auto 14:45 IST", True, t0, t0 + dt.timedelta(minutes=5)))
         self.assertTrue(server.should_send_telegram("manual refresh", True, t0, t0 + dt.timedelta(hours=2)))
 
     def test_add_log_records_timestamped_lines(self):
@@ -107,69 +126,15 @@ class SignalAndGuardTests(unittest.TestCase):
         self.assertEqual(len(server.logs), 1)
         self.assertIn("IST] test live log", server.logs[0])
 
-    def test_btst_eval_handles_2day_oi_breakdown_below_50dma(self):
-        fake_job = Mock()
-        x = {"name": "City Union Bank Ltd.", "filings": []}
-        t = {"close": 213.0, "atr": 10.0, "sma50": 226.4, "r21": -0.05}
-        # Below 50-DMA with 1-day OI only -> skipped
-        self.assertIsNone(movers._btst_eval(fake_job, x, "CUB", -0.055, -0.08, 226.4, 213.0, t, 0.08, True, "now", prev_doi=0.02))
-        # Below 50-DMA with 2-day consecutive OI surge (>+10% prev, >+5% today) -> STRONG SELL btst-sell-2d (2d)
-        sig = movers._btst_eval(fake_job, x, "CUB", -0.055, -0.08, 226.4, 213.0, t, 0.08, True, "now", prev_doi=0.18)
-        self.assertIsNotNone(sig)
-        self.assertEqual(sig["signal"], "STRONG SELL")
-        self.assertEqual(sig["kind"], "btst-sell-2d")
-        self.assertEqual(sig["horizon"], 2)
-
-    def test_live_news_signals_catches_brokerage_downgrade(self):
-        today = dt.date(2026, 12, 4)
-        bars = [{"d": (today - dt.timedelta(days=40 - i)).isoformat(), "o": 230.0, "h": 235.0, "l": 225.0, "c": 230.0, "pc": 230.0, "v": 1000000} for i in range(40)]
-        j = job.Job(progress=lambda _: None)
-        j.now = dt.datetime(2026, 12, 4, 13, 0)
-        j.today = today
-        j.holidays = set()
-        j.stocks = {"CUB": {"sym": "CUB", "name": "City Union Bank Ltd.", "bars": bars, "filings": [], "anns": [], "events": []}}
-        j.n = Mock()
-        j.n.fo_movers.return_value = {"time": "04-Dec-2026 13:00:00", "gainers": [], "losers": [{"sym": "CUB", "chg": -0.025, "ltp": 220.0}]}
-        j.n.live_oi_spurts.return_value = {"data": {"CUB": {"doi": 0.06}}}
-        j.n.news_10d.return_value = ["Fri 04 Dec 09:35: Investec downgrades City Union Bank to Hold, cuts target to Rs 245"]
-        j.n.live_quote.return_value = {"last": 220.0, "chg": -0.025, "open": 224.8, "prev": 225.4, "time": "04-Dec-2026 13:00:00"}
-        with patch.object(llm, "extract_catalysts", return_value={"CUB": {"event_type": "rating", "direction": "negative", "amount_cr": None, "timeline": None, "counterparty": "Investec", "guidance": "none", "material": True, "summary": "Investec downgraded to Hold on gold-loan slowdown."}}):
-            sigs = j.live_news_signals(set())
-        self.assertEqual(len(sigs), 1)
-        self.assertEqual(sigs[0]["sym"], "CUB")
-        self.assertEqual(sigs[0]["signal"], "SELL")
-        self.assertEqual(sigs[0]["kind"], "news-short")
-        self.assertEqual(sigs[0]["horizon"], 1)
-
-    def test_live_news_signals_skips_extended_chase_and_uses_realistic_atr_levels(self):
-        today = dt.date(2026, 12, 4)
-        # Extended +20% 21d stock up +4.6% today -> must NOT chase BUY
-        bars = []
-        px = 134.0
-        for i in range(40):
-            pc = px
-            px = px * (1.009 if i >= 18 else 1.0)
-            bars.append({"d": (today - dt.timedelta(days=40 - i)).isoformat(), "o": px, "h": px + 2, "l": px - 2, "c": px, "pc": pc, "v": 1000000})
-        j = job.Job(progress=lambda _: None)
-        j.now = dt.datetime(2026, 12, 4, 13, 30)
-        j.today = today
-        j.holidays = set()
-        j.stocks = {"BANKINDIA": {"sym": "BANKINDIA", "name": "Bank of India", "bars": bars, "filings": [], "anns": [], "events": []}}
-        j.n = Mock()
-        j.n.fo_movers.return_value = {"time": "04-Dec-2026 13:30:00", "gainers": [{"sym": "BANKINDIA", "chg": 0.046, "ltp": 168.4}], "losers": []}
-        j.n.live_oi_spurts.return_value = {"data": {"BANKINDIA": {"doi": 0.05}}}
-        with patch.object(llm, "extract_catalysts", return_value={}):
-            sigs = j.live_news_signals(set())
-        self.assertEqual(sigs, [])
-        self.assertTrue(any("skipped BUY chase" in msg for msg in j.filtered_events))
-        # Verify gap-risk-aware ATR levels (>= 2:1 R:R for catalysts)
-        lv_std = A.levels("BUY", {"close": 100.0, "atr": 4.0}, engine="pullback_breakout", horizon=3)
-        lv_cat = A.levels("BUY", {"close": 100.0, "atr": 4.0}, engine="overnight_catalyst", horizon=3)
-        self.assertGreaterEqual(lv_std["rr"], 1.5)
+    def test_atr_trade_levels_respect_direction_and_gap_risk(self):
+        lv_std = A.trade_levels("LONG", 100.0, 4.0, engine="pullback_breakout", horizon=3)
+        lv_cat = A.trade_levels("SHORT", 100.0, 4.0, engine="overnight_catalyst", horizon=3)
         self.assertEqual(lv_std["stop"], 94.0)
         self.assertEqual(lv_std["target"], 110.0)
-        self.assertEqual(lv_cat["stop"], 92.8)
-        self.assertEqual(lv_cat["target"], 112.8)
+        self.assertGreaterEqual(lv_std["rr"], 1.5)
+        self.assertEqual(lv_cat["stop"], 107.2)
+        self.assertEqual(lv_cat["target"], 87.2)
+        self.assertEqual(lv_cat["entry_zone"], [99.0, 101.0])
 
 
 if __name__ == "__main__":

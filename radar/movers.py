@@ -1,4 +1,4 @@
-"""Two-stage confirmation (09:30), freshness gate, permanent ENTER/WAIT/DROP live tracker, sizing, and scorecard."""
+"""v3 Two-stage confirmation, freshness gate, baseline-aware permanent tracker (per engine + per slot), sizing, and scorecard."""
 import datetime as dt
 import json
 import os
@@ -11,16 +11,39 @@ import engines as E
 from nse import parse_date
 
 TRACK = Path(__file__).resolve().parent.parent / "data" / "track.json"
+TRACK_META = Path(__file__).resolve().parent.parent / "data" / "track_meta.json"
 EVENING_FILE = Path(__file__).resolve().parent.parent / "data" / "evening_picks.json"
 STALE_MAX_SEC = 30 * 60
-MARGIN_PCT = 0.22  # approx SPAN + exposure margin for NSE stock futures
+MARGIN_PCT = 0.22
 
 HORIZON = dict(E.HORIZON)
 
 
-def compute_sizing(lot_size, entry, stop, risk_budget=None):
-    """Compute F&O lot value, approx margin, 1-lot risk at stop, and suggested lots for budget."""
-    budget = float(risk_budget if risk_budget is not None else os.getenv("RISK_PER_TRADE_INR", "10000"))
+def risk_budget_rs():
+    return float(os.getenv("RISK_PER_TRADE_RS") or os.getenv("RISK_PER_TRADE_INR") or "10000")
+
+
+def get_tracking_start_date(default_date_iso=None, persist_if_missing=False):
+    env_d = (os.getenv("TRACKING_START_DATE") or "").strip()
+    if env_d:
+        return env_d
+    if TRACK_META.exists():
+        try:
+            meta = json.loads(TRACK_META.read_text())
+            if meta.get("start_date"):
+                return meta["start_date"]
+        except Exception:
+            pass
+    d = default_date_iso or dt.date.today().isoformat()
+    if persist_if_missing:
+        A.atomic_write(TRACK_META, json.dumps({"start_date": d}, indent=2))
+    return d
+
+
+def compute_sizing(lot_size, entry, stop, risk_budget=None, half_risk=False):
+    """Compute F&O lot value, approx margin, 1-lot risk at stop, and suggested lots (over-budget -> ENTER-WATCH)."""
+    base_budget = float(risk_budget if risk_budget is not None else risk_budget_rs())
+    budget = base_budget * (0.5 if half_risk else 1.0)
     if not lot_size or lot_size <= 0 or not entry or not stop:
         return {
             "lot_size": lot_size or 0,
@@ -46,7 +69,6 @@ def compute_sizing(lot_size, entry, stop, risk_budget=None):
 
 
 def check_freshness(now_dt: dt.datetime, live_quotes=None, live_oi=None, prev_bhav=None, ann_age_sec=None, require_live=False):
-    """Gate live confirmation / BTST decisions on data freshness (<30 min in market hours + bhavcopy present)."""
     reasons = []
     in_mkt = dt.time(9, 15) <= now_dt.time() <= dt.time(15, 30) and now_dt.weekday() < 5
     if prev_bhav is not None and len(prev_bhav) == 0:
@@ -80,17 +102,25 @@ def check_freshness(now_dt: dt.datetime, live_quotes=None, live_oi=None, prev_bh
     return {"stale": bool(reasons), "reasons": reasons}
 
 
-def confirm_picks(
-    job,
-    evening_picks,
-    live_quotes,
-    live_oi_map,
-    prev_bhav,
-    now_dt: dt.datetime,
-    ann_age_sec=None,
-):
-    """Stage B (09:30 confirmation): uses `E.confirm_signal_rule` identically to backtest.
-    Returns (confirmed_rows, freshness_status). Entry price is confirmation-time price, NEVER prior close."""
+def _is_fresh_catalyst_under_60m(pick, now_dt: dt.datetime):
+    feats = pick.get("features") or {}
+    ts_iso = feats.get("filed_at") or feats.get("published_dt")
+    if not ts_iso:
+        return False
+    try:
+        t0 = dt.datetime.fromisoformat(ts_iso)
+        return 0 <= (now_dt - t0).total_seconds() <= 3600
+    except Exception:
+        return False
+
+
+def confirm_picks(job, evening_picks, live_quotes, live_oi_map, prev_bhav, now_dt: dt.datetime, ann_age_sec=None):
+    """Evaluate picks at confirmation/scan time using shared `E.confirm_signal_rule`.
+    Applies:
+    - WATCH-BIAS restriction on OOS-negative pre-results picks
+    - Already moved >=4% downgrade to WAIT (unless fresh catalyst <60m old)
+    - Over-budget 1-lot SL -> ENTER-WATCH
+    """
     fresh = check_freshness(
         now_dt,
         live_quotes={p["sym"]: live_quotes.get(p["sym"]) for p in evening_picks if live_quotes.get(p["sym"])},
@@ -110,10 +140,8 @@ def confirm_picks(
         lot_size = p.get("lot_size") or ((prev_bhav or {}).get(s) or {}).get("lot") or 0
         if fresh["stale"]:
             row.update(
-                action="WAIT",
-                stale=True,
-                entry_date=now_dt.date().isoformat(),
-                entry_time=now_dt.strftime("%H:%M"),
+                action="WAIT", stale=True,
+                entry_date=now_dt.date().isoformat(), entry_time=now_dt.strftime("%H:%M"),
                 confirm_reason="STALE: " + "; ".join(fresh["reasons"]) + " (no ENTER emitted)",
                 confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
             )
@@ -123,36 +151,42 @@ def confirm_picks(
         q = (live_quotes or {}).get(s)
         if not q or not q.get("last") or not q.get("open") or not q.get("prev"):
             row.update(
-                action="WAIT",
-                stale=True,
-                entry_date=now_dt.date().isoformat(),
-                entry_time=now_dt.strftime("%H:%M"),
+                action="WAIT", stale=True,
+                entry_date=now_dt.date().isoformat(), entry_time=now_dt.strftime("%H:%M"),
                 confirm_reason="STALE: live quote fields incomplete (no ENTER emitted)",
                 confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
             )
             out.append(row)
             continue
 
-        last = q["last"]
-        opn = q["open"]
-        prev = q["prev"]
-        vwap = q.get("vwap")
+        last, opn, prev, vwap = q["last"], q["open"], q["prev"], q.get("vwap")
         bars = job.stocks.get(s, {}).get("bars") or []
         avg20_vol = (sum(b.get("v") or 0 for b in bars[-20:]) / min(20, len(bars))) if bars else 0
-        vol_pace = None
-        if q.get("vol") is not None and avg20_vol > 0:
-            vol_pace = q["vol"] / (avg20_vol * expected_vol_frac)
-
-        oi_rec = oi_data.get(s) or {}
-        live_doi = oi_rec.get("doi")
+        vol_pace = (q["vol"] / (avg20_vol * expected_vol_frac)) if (q.get("vol") is not None and avg20_vol > 0) else None
+        live_doi = (oi_data.get(s) or {}).get("doi")
 
         action, reason, st_dict = E.confirm_signal_rule(
             p["direction"], prev, opn, last, vwap=vwap, vol_pace=vol_pace, live_doi=live_doi
         )
 
+        # Fresh catalyst <60m exempt from >=4% already-moved downgrade if direction aligned
+        chg = st_dict.get("chg") or 0.0
+        moved_4pct = (p["direction"] == "LONG" and chg >= 0.04) or (p["direction"] == "SHORT" and chg <= -0.04)
+        if moved_4pct and action == "WAIT" and _is_fresh_catalyst_under_60m(p, now_dt):
+            if (vol_pace or 0) >= 1.1 or (live_doi is not None and abs(live_doi) >= 0.03):
+                action = "ENTER"
+                reason = f"Fresh catalyst (<60m) confirmed at {A.inr(last, 2)} ({A.pct(chg, 1)})"
+
         atr_val = (A.tech(bars) or {}).get("atr") or max(0.01 * last, abs(p["entry"] - p["stop"]) / 1.5)
         lv = A.trade_levels(p["direction"], last, atr_val, engine=p["engine"], horizon=p.get("horizon") or 3)
-        sizing = compute_sizing(lot_size, last, lv["stop"] if lv else p.get("stop"))
+        sizing = compute_sizing(lot_size, last, lv["stop"] if lv else p.get("stop"), half_risk=bool(p.get("half_risk_budget")))
+
+        if p.get("bias_only") and action == "ENTER":
+            action = "WATCH-BIAS"
+            reason = f"WATCH-BIAS only (OOS <= 0): {reason}"
+        elif action == "ENTER" and sizing.get("exceeds_budget"):
+            action = "ENTER-WATCH"
+            reason = f"{reason} [over-budget: 1-lot SL Rs.{A.inr(sizing['risk_per_lot'])} > Rs.{A.inr(sizing['risk_budget'])}]"
 
         row.update(
             **(lv or {}),
@@ -162,7 +196,7 @@ def confirm_picks(
             entry_time=now_dt.strftime("%H:%M"),
             entry_date=now_dt.date().isoformat(),
             gap=st_dict.get("gap"),
-            live_chg=st_dict.get("chg"),
+            live_chg=chg,
             vwap=vwap,
             vol_pace=vol_pace,
             live_oi_doi=live_doi,
@@ -175,7 +209,6 @@ def confirm_picks(
 
 
 def _intraday_after_entry(job, sym, entry_date, entry_time):
-    """Fetch intraday bars strictly AFTER `entry_time` on `entry_date` (returns [] if unavailable)."""
     u = getattr(getattr(job, "n", None), "upstox", None)
     if not u:
         return []
@@ -217,24 +250,44 @@ def _summarize_group(rows):
     }
 
 
-def track(job, picks_to_log, live_quotes=None, nifty_bars=None):
-    """Permanently log EVERY evening pick and 09:30 ENTER/WAIT/DROP decision (never truncates/overwrites).
-    - Dedupes by (sym, engine, entry_date); re-running the same slot never duplicates or resets closed rows.
-    - Scores ENTER, WAIT, and DROP separately over horizon with 0.15% cost & excess vs Nifty.
-    - Zero intraday lookahead: checks Day-0 stops/targets ONLY on intraday bars strictly after entry_time.
+def _slot_group_of(pick, default_slot):
+    eng = pick.get("engine") or ""
+    if eng == "pre_results_anticipation":
+        return "pre_results"
+    if eng == "brokerage_action":
+        return "brokerage"
+    if default_slot in ("confirm", "evening"):
+        return "evening_confirm"
+    if default_slot == "intraday":
+        return "intraday"
+    return default_slot
+
+
+def track(job, picks_to_log, live_quotes=None, nifty_bars=None, slot_name="evening_confirm", tracking_start_date=None):
+    """Permanently log signals by engine & slot_group.
+    - Dedupe by (sym, direction, engine, entry_date, slot_group); manual intraday refreshes update status without duplicating.
+    - Cumulative stats filter strictly to `entry_date >= TRACKING_START_DATE`.
     """
     try:
         log = json.loads(TRACK.read_text())
     except Exception:
         log = []
 
+    start_date = tracking_start_date or get_tracking_start_date()
     cost_bps = float(os.getenv("FUTURES_COST_BPS", "15"))
     cost_rt = cost_bps / 10000.0
     today = job.today.isoformat()
-    by_key = {
-        (r["sym"], r.get("engine") or r.get("kind"), r.get("entry_date") or (r.get("first_seen") or "")[:10]): r
-        for r in log
-    }
+
+    by_key = {}
+    for r in log:
+        k = (
+            r["sym"],
+            r.get("direction") or "LONG",
+            r.get("engine") or r.get("kind") or "unknown",
+            r.get("entry_date") or (r.get("first_seen") or "")[:10],
+            r.get("slot_group") or "evening_confirm",
+        )
+        by_key[k] = r
 
     for s in picks_to_log:
         eng = s.get("engine") or s.get("kind") or "unknown"
@@ -242,21 +295,20 @@ def track(job, picks_to_log, live_quotes=None, nifty_bars=None):
         entry_px = s.get("entry")
         if not entry_px:
             continue
-        key = (s["sym"], eng, edate)
-        action = s.get("action") or "ENTER"
         direction = s.get("direction") or ("LONG" if "BUY" in (s.get("signal") or "") else "SHORT")
+        sg = s.get("slot_group") or _slot_group_of(s, slot_name)
+        key = (s["sym"], direction, eng, edate, sg)
+        action = s.get("action") or "ENTER"
         if key in by_key:
             existing = by_key[key]
-            # Never overwrite or reset closed trades; only update PENDING -> confirmed action on same day before close
-            if not existing.get("closed") and existing.get("action") == "PENDING" and action in ("ENTER", "WAIT", "DROP"):
-                existing.update(
-                    action=action,
-                    entry=entry_px,
-                    stop=s.get("stop"),
-                    target=s.get("target"),
-                    entry_time=s.get("entry_time") or job.now.strftime("%H:%M"),
-                    confirm_reason=s.get("confirm_reason") or "",
-                )
+            if not existing.get("closed"):
+                if existing.get("action") == "PENDING" or sg == "intraday":
+                    existing.update(
+                        action=action,
+                        confirm_reason=s.get("confirm_reason") or existing.get("confirm_reason", ""),
+                    )
+                    if existing.get("action") == "PENDING":
+                        existing.update(entry=entry_px, stop=s.get("stop"), target=s.get("target"))
             continue
 
         row = {
@@ -264,6 +316,7 @@ def track(job, picks_to_log, live_quotes=None, nifty_bars=None):
             "name": s.get("name", s["sym"]),
             "direction": direction,
             "engine": eng,
+            "slot_group": sg,
             "action": action,
             "entry_date": edate,
             "entry_time": s.get("entry_time") or job.now.strftime("%H:%M"),
@@ -310,8 +363,7 @@ def track(job, picks_to_log, live_quotes=None, nifty_bars=None):
         d0_bars = [b for b in bars if b["d"] == edate]
         if d0_bars:
             used = 1
-            intra = _intraday_after_entry(job, sym, edate, etime)
-            for ib in intra:
+            for ib in _intraday_after_entry(job, sym, edate, etime):
                 hit_stop = r.get("stop") and (ib["l"] <= r["stop"] if is_long else ib["h"] >= r["stop"])
                 hit_tgt = r.get("target") and (ib["h"] >= r["target"] if is_long else ib["l"] <= r["target"])
                 if hit_stop:
@@ -377,23 +429,36 @@ def track(job, picks_to_log, live_quotes=None, nifty_bars=None):
 
     A.atomic_write(TRACK, json.dumps(log, indent=1))
 
-    enter_rows = [r for r in log if r.get("action", "ENTER") == "ENTER"]
-    wait_rows = [r for r in log if r.get("action") == "WAIT"]
-    drop_rows = [r for r in log if r.get("action") == "DROP"]
+    # Cumulative stats count ONLY picks on/after TRACKING_START_DATE
+    cum_rows = [r for r in log if (r.get("entry_date") or (r.get("first_seen") or "")[:10]) >= start_date]
+    enter_rows = [r for r in cum_rows if r.get("action", "ENTER") in ("ENTER", "ENTER-WATCH")]
+    by_action = {
+        act: _summarize_group([r for r in cum_rows if r.get("action") == act])
+        for act in ("ENTER", "ENTER-WATCH", "WAIT", "DROP", "WATCH-BIAS")
+    }
+    engines_seen = sorted({r.get("engine") or r.get("kind") or "unknown" for r in cum_rows})
+    by_engine = {
+        eng: _summarize_group([r for r in enter_rows if (r.get("engine") or r.get("kind")) == eng])
+        for eng in engines_seen
+    }
+    slots_seen = sorted({r.get("slot_group") or "evening_confirm" for r in cum_rows})
+    by_slot = {
+        sg: _summarize_group([r for r in enter_rows if (r.get("slot_group") or "evening_confirm") == sg])
+        for sg in slots_seen
+    }
     summary = {
         **_summarize_group(enter_rows),
-        "by_action": {
-            "ENTER": _summarize_group(enter_rows),
-            "WAIT": _summarize_group(wait_rows),
-            "DROP": _summarize_group(drop_rows),
-        },
-        "total_logged": len(log),
+        "tracking_start_date": start_date,
+        "by_action": by_action,
+        "by_engine": by_engine,
+        "by_slot": by_slot,
+        "total_logged": len(cum_rows),
+        "all_history_logged": len(log),
     }
     return sorted(log, key=lambda r: r.get("first_seen", ""), reverse=True), summary
 
 
 def daily_scorecard(evening_prev, confirm_rows, tracker_rows):
-    """Build last-session picks scorecard showing ENTER/WAIT/DROP, entry, current/exit, net P&L vs Nifty."""
     by_sym_trk = {}
     for r in tracker_rows:
         key = (r["sym"], r.get("engine") or r.get("kind"))
@@ -401,7 +466,10 @@ def daily_scorecard(evening_prev, confirm_rows, tracker_rows):
             by_sym_trk[key] = r
     by_sym_conf = {c["sym"]: c for c in (confirm_rows or [])}
     rows = []
-    for p in (evening_prev or {}).get("picks", []):
+    ev_picks = (evening_prev or {}).get("picks") or []
+    if not ev_picks and (evening_prev or {}).get("by_group"):
+        ev_picks = [p for grp_rows in evening_prev["by_group"].values() for p in grp_rows]
+    for p in ev_picks:
         s = p["sym"]
         c = by_sym_conf.get(s) or {}
         t = by_sym_trk.get((s, p["engine"])) or {}
@@ -469,10 +537,7 @@ def live_movers_oi(job):
             oi = oi_map.get(s)
             name = job.stocks.get(s, {}).get("name", s)
             out.append({
-                "sym": s,
-                "name": name,
-                "chg": r["chg"],
-                "ltp": r["ltp"],
+                "sym": s, "name": name, "chg": r["chg"], "ltp": r["ltp"],
                 "oi_chg": oi["doi"] if oi else None,
                 "rollover": oi.get("rollover") if oi else False,
             })

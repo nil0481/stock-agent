@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NSE F&amp;O Momentum Radar</title>
+<title>NSE F&amp;O Momentum Radar v3</title>
 <style>
 :root{
   --bg:#f6f7f9; --panel:#ffffff; --ink:#15181d; --muted:#5d6672; --line:#e3e6ea;
@@ -19,7 +19,7 @@
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.wrap{max-width:1280px;margin:0 auto;padding:20px 16px 60px}
+.wrap{max-width:1320px;margin:0 auto;padding:20px 16px 60px}
 header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:18px}
 h1{font-size:22px;margin:0}
 h2{font-size:17px;margin:26px 0 10px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
@@ -37,7 +37,7 @@ button:disabled{opacity:.55;cursor:progress}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 .chip{display:inline-block;background:var(--chip);border-radius:20px;padding:1px 9px;font-size:12px;color:var(--muted);margin-right:4px}
 .empty{color:var(--muted);font-style:italic;padding:10px 12px}
-.tbl{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.tbl{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-bottom:12px}
 table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}
 td.wrap{white-space:normal;min-width:220px}
@@ -58,7 +58,7 @@ a{color:var(--accent)}
 <div class="wrap">
   <header>
     <div>
-      <h1>NSE F&amp;O Momentum Radar <span class="chip" id="modeBadge">LIVE</span></h1>
+      <h1>NSE F&amp;O Momentum Radar v3 <span class="chip" id="modeBadge">LIVE</span></h1>
       <div class="meta" id="meta">Loading…</div>
     </div>
     <div style="text-align:right">
@@ -69,31 +69,45 @@ a{color:var(--accent)}
 
   <div id="banners"></div>
 
-  <h2>Actionable Picks <small id="top5Sub">20:30 evening scan · 09:30 confirm (ENTER only) · 14:45 BTST</small></h2>
-  <div class="tbl"><table id="top5"></table></div>
+  <h2>A · Pre-Results Anticipation <small>1–5 sessions before results · half-risk budget · gap-risk flag</small></h2>
+  <div class="tbl"><table id="sec_pre_results"></table></div>
+
+  <h2>B · Brokerage Action <small id="brokSub">firm upgrades/downgrades &amp; target revisions · UNVALIDATED</small></h2>
+  <div class="tbl"><table id="sec_brokerage"></table></div>
+
+  <h2>C · Overnight / Intraday Catalysts <small id="catSub">materiality-gated filings &amp; PDF extraction</small></h2>
+  <div class="tbl"><table id="sec_catalyst"></table></div>
+  <div id="catWatchWrap" style="display:none"><h3>Catalyst WATCH (material, below ENTER score)</h3><div class="tbl"><table id="catWatch"></table></div></div>
+
+  <h2>D · Daily Momentum <small>top gainers/losers continuation + OI / PEAD / sector / breakout</small></h2>
+  <div class="tbl"><table id="sec_daily_momentum"></table></div>
 
   <div id="waitDropWrap" style="display:none">
     <h2>WAIT / DROP at Confirmation <small>excluded from ENTER; tracked as counterfactuals</small></h2>
     <div class="tbl"><table id="waitDrop"></table></div>
   </div>
 
-  <h2>Last Session Scorecard <small>all ENTER / WAIT / DROP decisions scored net of cost vs Nifty 50</small></h2>
+  <h2>Last Session Scorecard <small>all ENTER / ENTER-WATCH / WAIT / DROP decisions net of 0.15% cost vs Nifty</small></h2>
   <div class="tbl"><table id="scorecard"></table></div>
 
-  <h2>Cumulative Live Tracker <small id="trackSum">permanent log of every ENTER, WAIT, and DROP decision</small></h2>
-  <div class="tbl" style="margin-bottom:10px"><table id="trackByAct"></table></div>
+  <h2>Cumulative Live Tracker <small id="trackSum">counts picks on/after TRACKING_START_DATE separately per engine &amp; slot</small></h2>
+  <div class="grid" style="margin-bottom:12px">
+    <div class="tbl"><table id="trackByEngine"></table></div>
+    <div class="tbl"><table id="trackBySlot"></table></div>
+  </div>
+  <div class="tbl"><table id="trackByAct"></table></div>
   <div class="tbl"><table id="tracker"></table></div>
+
+  <h2>Top F&amp;O Gainers &amp; Losers Classification <small>continuation vs reversal vs avoid_extended</small></h2>
+  <div class="tbl"><table id="topMoversBoard"></table></div>
 
   <h2>Avoid / Filtered <small>extension, low materiality, credit-rating debt, or rollover exclusions</small></h2>
   <div class="tbl"><table id="avoid"></table></div>
 
-  <h2>Pre-Results Watchlist <small>WATCH ONLY (never emits BUY)</small></h2>
-  <div class="tbl"><table id="watch"></table></div>
-
-  <h2>Walk-Forward OOS Engine Status <small>PROVISIONAL = positive OOS but negative IS or CI straddles 0; DISABLED = OOS <= 0</small></h2>
+  <h2>Walk-Forward OOS Engine Status <small>ENABLED requires IS&gt;0, OOS&gt;0, and 95% CI&gt;0</small></h2>
   <div class="tbl"><table id="oos"></table></div>
 
-  <h2>Live Top Movers &amp; Sector Themes <small>market hours only · rollover-excluded OI</small></h2>
+  <h2>Live Top Movers &amp; Sector Themes <small>market hours only</small></h2>
   <div class="grid" id="liveMovers" style="margin-bottom:12px"></div>
   <div class="grid" id="themes"></div>
 
@@ -109,7 +123,7 @@ const pct = (x, d=2) => x == null ? "n/a" : `<span class="${x>=0?"up":"down"}">$
 const badge = (txt, cls) => `<span class="sig ${cls}">${esc(txt)}</span>`;
 const dirBadge = d => badge(d, d === "LONG" ? "buy" : d === "SHORT" ? "sell" : "risky");
 const actBadge = a => badge(a, a === "ENTER" ? "buy" : a === "DROP" ? "sell" : "risky");
-const statusCls = s => s === "ENABLED" ? "buy" : s === "PROVISIONAL" ? "risky" : "sell";
+const statusCls = s => s === "ENABLED" ? "buy" : (s === "PROVISIONAL" || s === "UNVALIDATED" || s === "WATCH-BIAS") ? "risky" : "sell";
 
 let data = null;
 
@@ -124,125 +138,107 @@ async function load() {
   }
 }
 
-function render() {
-  const d = data;
-  $("#modeBadge").textContent = d.paper_trade ? "PAPER" : "LIVE";
-  const fr = d.freshness || {};
-  $("#meta").innerHTML = `Built ${esc(d.generated_at)} · <b>${esc(d.slot_label || d.slot)}</b> · close ${esc(d.as_of_close)} · `
-    + `${d.loaded}/${d.universe} F&amp;O stocks · prices: ${esc(fr.price_source || "n/a")} · OI bhav: ${esc(fr.oi_bhav_date || "missing")} · `
-    + `cost: ${d.cost_bps ?? 15} bps RT · risk/trade: ₹${inr(d.risk_budget_inr ?? 10000, 0)}`
-    + (d.llm ? ` · LLM extractor (${d.llm_usage?.calls ?? 0} calls, ${d.llm_usage?.cached ?? 0} cached)` : " · LLM off");
-
-  const banners = [];
-  if (fr.stale) {
-    banners.push(`<div class="banner stale">STALE DATA GATE ACTIVE: ${esc((fr.reasons||[]).join("; "))} — No ENTER signals emitted.</div>`);
+function renderSection(id, rows, emptyMsg) {
+  const el = $(id);
+  if (!rows || !rows.length) {
+    el.innerHTML = `<tr><td class="empty">${esc(emptyMsg)}</td></tr>`;
+    return;
   }
-  if (d.slot === "confirm" && d.no_picks_to_confirm) {
-    banners.push(`<div class="banner notrade">NO PICKS TO CONFIRM — No pending 20:30 evening picks found for confirmation.</div>`);
-  } else if (d.abstain) {
-    banners.push(`<div class="banner notrade">NO TRADE — Abstaining: no F&amp;O setup cleared threshold / confirmation / freshness gate.</div>`);
-  }
-  $("#banners").innerHTML = banners.join("");
-
-  const P = d.top5 || [];
-  $("#top5Sub").textContent = `${d.for_session || ""} · max 5 picks, max 2/sector`;
-  $("#top5").innerHTML = P.length ? `<tr><th>Stock</th><th>Dir</th><th>Action</th><th>Engine</th><th>Catalyst</th><th class="num">Entry Zone</th><th class="num">Stop</th><th class="num">Target</th><th class="num">Horizon</th><th>Sizing (Lots / Margin / SL Risk)</th><th>Engine OOS</th><th>Invalidation</th></tr>` +
-    P.map(p => {
+  el.innerHTML = `<tr><th>Stock</th><th>Dir</th><th class="num">Score</th><th>Action</th><th>Engine</th><th>Driver / Catalyst</th><th class="num">Entry Zone</th><th class="num">Stop</th><th class="num">Target</th><th class="num">Hor</th><th>Sizing (Lot / Margin / 1-lot SL)</th><th>Status</th><th>Invalidation</th></tr>` +
+    rows.map(p => {
       const ez = p.entry_zone ? `${inr(p.entry_zone[0])}–${inr(p.entry_zone[1])}` : inr(p.entry);
-      const ci = p.engine_oos_ci95 ? `[${(p.engine_oos_ci95[0]*100).toFixed(1)}%, ${(p.engine_oos_ci95[1]*100).toFixed(1)}%]` : "n/a";
-      const engStats = p.engine_oos_n ? `${badge(p.engine_status || "PROVISIONAL", statusCls(p.engine_status))} ${(p.engine_oos_win*100).toFixed(0)}% win, ${pct(p.engine_oos_net,2)} (n=${p.engine_oos_n}, CI ${ci})` : badge(p.engine_status || "DISABLED", "none");
-      const sz = p.lot_size ? `Lot ${p.lot_size} · Margin ~₹${inr(p.approx_margin, 0)}<div class="note">1-lot SL ₹${inr(p.risk_per_lot, 0)} · ${p.exceeds_budget ? `<span class="down">⚠ exceeds ₹${inr(p.risk_budget,0)} budget</span>` : `Lots: <b>${p.suggested_lots}</b>`}</div>` : "n/a";
+      const sz = p.lot_size ? `Lot ${p.lot_size} · ~₹${inr(p.approx_margin, 0)}<div class="note">1-lot SL ₹${inr(p.risk_per_lot, 0)} · ${p.exceeds_budget ? `<span class="down">⚠ &gt;₹${inr(p.risk_budget,0)}</span>` : `Lots: <b>${p.suggested_lots}</b>`}</div>` : "n/a";
+      const stTxt = p.engine === "brokerage_action" ? badge("UNVALIDATED", "risky") : `${badge(p.engine_status || "WATCH-BIAS", statusCls(p.engine_status))} <span class="note">n=${p.engine_oos_n ?? 0}${p.engine_oos_net != null ? ` (${(p.engine_oos_net*100).toFixed(2)}%)` : ""}</span>`;
       return `<tr><td><b>${esc(p.sym)}</b><div class="note">${esc(p.industry)}</div></td>
-        <td>${dirBadge(p.direction)}</td>
-        <td>${p.action ? actBadge(p.action) : badge("SCAN", "none")}${p.confirm_reason ? `<div class="note">${esc(p.confirm_reason)}</div>` : ""}</td>
+        <td>${dirBadge(p.direction)}</td><td class="num">${p.score ?? ""}</td>
+        <td>${p.action ? actBadge(p.action) : badge(p.bias_only ? "WATCH-BIAS" : "SCAN", "none")}${p.confirm_reason ? `<div class="note">${esc(p.confirm_reason)}</div>` : ""}</td>
         <td><code>${esc(p.engine)}</code></td>
         <td class="wrap">${esc(p.catalyst)}</td>
         <td class="num">${ez}</td><td class="num">${inr(p.stop)}</td><td class="num">${inr(p.target)}</td>
         <td class="num">${p.horizon}d</td>
         <td class="wrap">${sz}</td>
-        <td class="wrap">${engStats}</td>
+        <td class="wrap">${stTxt}</td>
         <td class="wrap">${esc(p.invalidation)}</td></tr>`;
-    }).join("")
-    : `<tr><td class="empty">${d.no_picks_to_confirm ? "NO PICKS TO CONFIRM." : "NO TRADE today (abstained)."}</td></tr>`;
+    }).join("");
+}
+
+function render() {
+  const d = data;
+  $("#modeBadge").textContent = d.paper_trade ? "PAPER" : "LIVE";
+  const fr = d.freshness || {};
+  $("#meta").innerHTML = `Built ${esc(d.generated_at)} · <b>${esc(d.slot_label || d.slot)}</b> · close ${esc(d.as_of_close)} · `
+    + `${d.loaded}/${d.universe} F&amp;O · prices: ${esc(fr.price_source || "n/a")} · OI bhav: ${esc(fr.oi_bhav_date || "missing")} · `
+    + `risk/trade: ₹${inr(d.risk_budget_rs ?? 10000, 0)} · tracking since ${esc(d.tracking_start_date || "")}`;
+
+  const banners = [];
+  if (fr.stale) banners.push(`<div class="banner stale">STALE DATA GATE ACTIVE: ${esc((fr.reasons||[]).join("; "))} — No ENTER emitted.</div>`);
+  if (d.slot === "confirm" && d.no_picks_to_confirm) banners.push(`<div class="banner notrade">NO PICKS TO CONFIRM — No pending 20:30 evening picks.</div>`);
+  else if (d.abstain) banners.push(`<div class="banner notrade">NO TRADE across all sections today.</div>`);
+  $("#banners").innerHTML = banners.join("");
+
+  const bg = d.by_group || {};
+  renderSection("#sec_pre_results", bg.pre_results, "NO TRADE in Pre-Results Anticipation.");
+  $("#brokSub").textContent = `firm rating/target actions · source: ${d.brokerage_source_status || "ok"} · UNVALIDATED`;
+  renderSection("#sec_brokerage", bg.brokerage, `NO TRADE in Brokerage Action (${d.brokerage_source_status || "ok"}).`);
+  const cd = d.catalyst_diag || {};
+  $("#catSub").textContent = `seen ${cd.announcements_seen ?? 0}, passed materiality ${cd.passed_materiality ?? 0}, amt missing ${cd.amount_missing ?? 0}`;
+  renderSection("#sec_catalyst", bg.catalyst, "NO TRADE in Catalyst.");
+  renderSection("#sec_daily_momentum", bg.daily_momentum, "NO TRADE in Daily Momentum.");
+
+  const CW = d.catalyst_watch || [];
+  $("#catWatchWrap").style.display = CW.length ? "block" : "none";
+  $("#catWatch").innerHTML = CW.length ? `<tr><th>Stock</th><th>Dir</th><th class="num">Score</th><th class="num">Amt (cr)</th><th class="num">% Mcap</th><th class="num">% Rev</th><th>Catalyst</th></tr>` +
+    CW.map(w => `<tr><td><b>${esc(w.sym)}</b></td><td>${dirBadge(w.direction)}</td><td class="num">${w.score}</td><td class="num">${w.amt_cr != null ? inr(w.amt_cr, 1) : "n/a"}</td><td class="num">${w.pct_mcap != null ? (w.pct_mcap*100).toFixed(2)+"%" : "n/a"}</td><td class="num">${w.pct_rev != null ? (w.pct_rev*100).toFixed(2)+"%" : "n/a"}</td><td class="wrap">${esc(w.catalyst)}</td></tr>`).join("") : "";
 
   const WD = d.wait_drop || [];
   $("#waitDropWrap").style.display = WD.length ? "block" : "none";
   $("#waitDrop").innerHTML = WD.length ? `<tr><th>Stock</th><th>Dir</th><th>Action</th><th>Engine</th><th>Reason</th><th>Catalyst</th></tr>` +
-    WD.map(p => `<tr><td><b>${esc(p.sym)}</b></td><td>${dirBadge(p.direction)}</td><td>${actBadge(p.action)}</td>
-      <td><code>${esc(p.engine)}</code></td><td class="wrap">${esc(p.confirm_reason)}</td><td class="wrap">${esc(p.catalyst)}</td></tr>`).join("") : "";
+    WD.map(p => `<tr><td><b>${esc(p.sym)}</b></td><td>${dirBadge(p.direction)}</td><td>${actBadge(p.action)}</td><td><code>${esc(p.engine)}</code></td><td class="wrap">${esc(p.confirm_reason)}</td><td class="wrap">${esc(p.catalyst)}</td></tr>`).join("") : "";
 
   const SC = d.scorecard || [];
-  $("#scorecard").innerHTML = SC.length ? `<tr><th>Stock</th><th>Dir</th><th>Engine</th><th>Action</th><th class="num">Entry</th><th class="num">Current/Exit</th><th class="num">Net P&amp;L</th><th class="num">Excess vs Nifty</th><th>Exit / Status</th></tr>` +
-    SC.map(r => `<tr><td><b>${esc(r.sym)}</b></td><td>${dirBadge(r.direction)}</td><td><code>${esc(r.engine)}</code></td>
-      <td>${actBadge(r.action)}<div class="note">${esc(r.confirm_reason)}</div></td>
-      <td class="num">${inr(r.entry)}</td><td class="num">${inr(r.current)}</td>
-      <td class="num">${pct(r.net_ret)}</td><td class="num">${pct(r.excess_vs_nifty)}</td><td>${esc(r.exit_reason || r.status)}</td></tr>`).join("")
+  $("#scorecard").innerHTML = SC.length ? `<tr><th>Stock</th><th>Dir</th><th>Engine</th><th>Action</th><th class="num">Entry</th><th class="num">Current/Exit</th><th class="num">Net P&amp;L</th><th class="num">Ex Nifty</th><th>Exit / Status</th></tr>` +
+    SC.map(r => `<tr><td><b>${esc(r.sym)}</b></td><td>${dirBadge(r.direction)}</td><td><code>${esc(r.engine)}</code></td><td>${actBadge(r.action)}</td><td class="num">${inr(r.entry)}</td><td class="num">${inr(r.current)}</td><td class="num">${pct(r.net_ret)}</td><td class="num">${pct(r.excess_vs_nifty)}</td><td>${esc(r.exit_reason || r.status)}</td></tr>`).join("")
     : `<tr><td class="empty">No prior evening picks to score yet.</td></tr>`;
 
-  const T = d.tracker || [];
-  const ts = d.track_summary;
-  $("#trackSum").textContent = ts
-    ? `ENTER: ${ts.n} closed · ${ts.win_rate != null ? (ts.win_rate*100).toFixed(0)+"% win" : "n/a"} · avg net ${ts.avg_net != null ? (ts.avg_net*100).toFixed(2)+"%" : "n/a"} · exNifty ${ts.excess_vs_nifty != null ? (ts.excess_vs_nifty*100).toFixed(2)+"%" : "n/a"} · DD ${ts.max_dd != null ? (ts.max_dd*100).toFixed(2)+"%" : "n/a"} · ${ts.open} open`
-    : "no signals logged yet";
-  const ba = (ts && ts.by_action) || {};
-  $("#trackByAct").innerHTML = `<tr><th>Confirmation Action</th><th class="num">Closed</th><th class="num">Open</th><th class="num">Win%</th><th class="num">Avg Net</th><th class="num">Avg Ex Nifty</th><th class="num">Max DD</th></tr>` +
-    ["ENTER", "WAIT", "DROP"].map(a => {
-      const g = ba[a] || {n:0, open:0};
-      return `<tr><td>${actBadge(a)}</td><td class="num">${g.n}</td><td class="num">${g.open}</td>
-        <td class="num">${g.win_rate != null ? (g.win_rate*100).toFixed(1)+"%" : "n/a"}</td>
-        <td class="num">${pct(g.avg_net)}</td><td class="num">${pct(g.excess_vs_nifty)}</td><td class="num">${pct(g.max_dd)}</td></tr>`;
-    }).join("");
+  const ts = d.track_summary || {};
+  $("#trackSum").textContent = `since ${ts.tracking_start_date || d.tracking_start_date || ""} · ENTER ${ts.n ?? 0} closed, ${ts.open ?? 0} open · avg net ${ts.avg_net != null ? (ts.avg_net*100).toFixed(2)+"%" : "n/a"}`;
+  const renderStatsTbl = (id, label, map) => {
+    const entries = Object.entries(map || {});
+    $(id).innerHTML = `<tr><th>${label}</th><th class="num">Closed</th><th class="num">Open</th><th class="num">Win%</th><th class="num">Avg Net</th><th class="num">Ex Nifty</th><th class="num">Max DD</th></tr>` +
+      (entries.length ? entries.map(([k, g]) => `<tr><td><code>${esc(k)}</code></td><td class="num">${g.n}</td><td class="num">${g.open}</td><td class="num">${g.win_rate != null ? (g.win_rate*100).toFixed(1)+"%" : "n/a"}</td><td class="num">${pct(g.avg_net)}</td><td class="num">${pct(g.excess_vs_nifty)}</td><td class="num">${pct(g.max_dd)}</td></tr>`).join("") : `<tr><td class="empty" colspan="7">No data yet.</td></tr>`);
+  };
+  renderStatsTbl("#trackByEngine", "Engine", ts.by_engine);
+  renderStatsTbl("#trackBySlot", "Slot Group", ts.by_slot);
+  renderStatsTbl("#trackByAct", "Action", ts.by_action);
 
-  $("#tracker").innerHTML = T.length ? `<tr><th>Entry Date/Time</th><th>Action</th><th>Dir</th><th>Stock</th><th>Engine</th><th class="num">Entry</th><th class="num">Exit/Now</th><th class="num">Net P&amp;L</th><th class="num">Ex Nifty</th><th>Exit / Status</th><th class="num">Sess</th></tr>` +
-    T.map(t => `<tr><td>${esc(t.entry_date)} ${esc(t.entry_time||"")}</td><td>${actBadge(t.action||"ENTER")}</td><td>${dirBadge(t.direction||"LONG")}</td>
-      <td><b>${esc(t.sym)}</b></td><td><code>${esc(t.engine||t.kind)}</code></td>
-      <td class="num">${inr(t.entry)}</td><td class="num">${inr(t.last)}</td>
-      <td class="num">${pct(t.net_ret)}</td><td class="num">${pct(t.excess_vs_nifty)}</td>
-      <td>${esc(t.exit_reason ? `${t.exit_reason} (${t.closed})` : t.status)}</td>
-      <td class="num">${t.sessions ?? ""}/${t.horizon ?? ""}</td></tr>`).join("")
+  const T = d.tracker || [];
+  $("#tracker").innerHTML = T.length ? `<tr><th>Date/Time</th><th>Slot</th><th>Action</th><th>Dir</th><th>Stock</th><th>Engine</th><th class="num">Entry</th><th class="num">Exit/Now</th><th class="num">Net P&amp;L</th><th class="num">Ex Nifty</th><th>Exit / Status</th></tr>` +
+    T.map(t => `<tr><td>${esc(t.entry_date)} ${esc(t.entry_time||"")}</td><td><code>${esc(t.slot_group||"")}</code></td><td>${actBadge(t.action||"ENTER")}</td><td>${dirBadge(t.direction||"LONG")}</td><td><b>${esc(t.sym)}</b></td><td><code>${esc(t.engine||t.kind)}</code></td><td class="num">${inr(t.entry)}</td><td class="num">${inr(t.last)}</td><td class="num">${pct(t.net_ret)}</td><td class="num">${pct(t.excess_vs_nifty)}</td><td>${esc(t.exit_reason ? `${t.exit_reason} (${t.closed})` : t.status)}</td></tr>`).join("")
     : `<tr><td class="empty">No signals logged yet.</td></tr>`;
 
-  const AV = d.avoid || [];
-  $("#avoid").innerHTML = AV.length ? `<tr><th>Stock</th><th>Name</th><th>Reason</th></tr>` +
-    AV.map(a => `<tr><td><b>${esc(a.sym)}</b></td><td>${esc(a.name)}</td><td class="wrap">${esc(a.reason)}</td></tr>`).join("")
-    : `<tr><td class="empty">None flagged.</td></tr>`;
+  const TM = d.top_movers_board || [];
+  $("#topMoversBoard").innerHTML = TM.length ? `<tr><th>Stock</th><th>Side</th><th class="num">1d</th><th class="num">5d</th><th class="num">ATR Ext</th><th class="num">CLV</th><th class="num">OI Chg</th><th>Tag</th></tr>` +
+    TM.slice(0, 20).map(m => `<tr><td><b>${esc(m.sym)}</b></td><td>${badge(m.side, m.side==="gainer"?"buy":"sell")}</td><td class="num">${pct(m.r1,1)}</td><td class="num">${pct(m.r5,1)}</td><td class="num">${m.atr_ext}×</td><td class="num">${m.clv.toFixed(2)}</td><td class="num">${pct(m.doi,1)}</td><td>${badge(m.tag, m.tag==="continuation"?"buy":m.tag==="avoid_extended"?"sell":"risky")}</td></tr>`).join("")
+    : `<tr><td class="empty">None yet.</td></tr>`;
 
-  const WT = d.watch || [];
-  $("#watch").innerHTML = WT.length ? `<tr><th>Stock</th><th>Results Date</th><th class="num">CMP</th><th class="num">Peer PAT Med</th><th class="num">Runup vs Sec</th><th class="num">Deliv %</th><th class="num">Val Pct</th><th>Confirmation Rule</th></tr>` +
-    WT.map(w => `<tr><td><b>${esc(w.sym)}</b><div class="note">${esc(w.industry)}</div></td>
-      <td>${esc(w.results_date)}</td><td class="num">${inr(w.cmp)}</td>
-      <td class="num">${pct(w.peer_pat_med, 0)}</td><td class="num">${pct(w.runup_vs_sector, 1)}</td>
-      <td class="num">${w.deliv_pct != null ? w.deliv_pct.toFixed(1)+"%" : "n/a"}</td>
-      <td class="num">${w.val_percentile != null ? w.val_percentile.toFixed(0)+"th" : "n/a"}</td>
-      <td class="wrap">${esc(w.confirm_rule)}</td></tr>`).join("")
-    : `<tr><td class="empty">No upcoming F&amp;O results in next 7 days.</td></tr>`;
+  const AV = d.avoid || [];
+  $("#avoid").innerHTML = AV.length ? `<tr><th>Stock</th><th>Name</th><th>Reason</th></tr>` + AV.map(a => `<tr><td><b>${esc(a.sym)}</b></td><td>${esc(a.name)}</td><td class="wrap">${esc(a.reason)}</td></tr>`).join("") : `<tr><td class="empty">None flagged.</td></tr>`;
 
   const OOS = d.oos_summary || {};
-  const oosRows = Object.entries(OOS);
-  $("#oos").innerHTML = oosRows.length ? `<tr><th>Engine</th><th>Status</th><th class="num">IS Net Exp</th><th class="num">OOS n</th><th class="num">OOS Win%</th><th class="num">OOS Net Exp</th><th class="num">OOS Ex Nifty</th><th>OOS 95% CI</th></tr>` +
-    oosRows.map(([eng, s]) => {
+  $("#oos").innerHTML = Object.keys(OOS).length ? `<tr><th>Engine</th><th>Status</th><th class="num">IS Net</th><th class="num">OOS n</th><th class="num">OOS Win%</th><th class="num">OOS Net</th><th class="num">OOS Ex Nifty</th><th class="num">Max Gap SL</th><th>OOS 95% CI</th></tr>` +
+    Object.entries(OOS).map(([eng, s]) => {
       const ci = s.ci_95 ? `[${(s.ci_95[0]*100).toFixed(2)}%, ${(s.ci_95[1]*100).toFixed(2)}%]` : "n/a";
-      return `<tr><td><code>${esc(eng)}</code></td>
-        <td>${badge(s.status || (s.enabled ? "PROVISIONAL" : "DISABLED"), statusCls(s.status || (s.enabled ? "PROVISIONAL" : "DISABLED")))}</td>
-        <td class="num">${pct(s.is_net_expectancy)}</td>
-        <td class="num">${s.n_oos ?? 0}</td>
-        <td class="num">${s.win_rate != null ? (s.win_rate*100).toFixed(1)+"%" : "n/a"}</td>
-        <td class="num">${pct(s.net_expectancy)}</td><td class="num">${pct(s.excess_vs_nifty)}</td>
-        <td>${ci}</td></tr>`;
-    }).join("")
-    : `<tr><td class="empty">backtest_oos.json missing — all engines fail-closed DISABLED. Run python radar/backtest.py.</td></tr>`;
+      return `<tr><td><code>${esc(eng)}</code></td><td>${badge(s.status || "DISABLED", statusCls(s.status))}</td><td class="num">${pct(s.is_net_expectancy)}</td><td class="num">${s.n_oos ?? 0}</td><td class="num">${s.win_rate != null ? (s.win_rate*100).toFixed(1)+"%" : "n/a"}</td><td class="num">${pct(s.net_expectancy)}</td><td class="num">${pct(s.excess_vs_nifty)}</td><td class="num">${pct(s.max_gap_loss)}</td><td>${ci}</td></tr>`;
+    }).join("") : `<tr><td class="empty">Run python radar/backtest.py.</td></tr>`;
 
   const LM = d.live_movers;
   $("#liveMovers").innerHTML = LM ? [
-    `<div class="card"><h3>⬆ Top Live Gainers</h3><span class="chip">${esc(LM.time||"")}</span><ul>${(LM.gainers||[]).map(m => `<li><b>${esc(m.sym)}</b> ${pct(m.chg, 1)}${m.oi_chg != null ? ` · OI ${pct(m.oi_chg,0)}` : (m.rollover ? " · rollover" : "")}</li>`).join("")}</ul></div>`,
-    `<div class="card"><h3>⬇ Top Live Losers</h3><span class="chip">${esc(LM.time||"")}</span><ul>${(LM.losers||[]).map(m => `<li><b>${esc(m.sym)}</b> ${pct(m.chg, 1)}${m.oi_chg != null ? ` · OI ${pct(m.oi_chg,0)}` : (m.rollover ? " · rollover" : "")}</li>`).join("")}</ul></div>`
+    `<div class="card"><h3>⬆ Live Gainers</h3><span class="chip">${esc(LM.time||"")}</span><ul>${(LM.gainers||[]).map(m => `<li><b>${esc(m.sym)}</b> ${pct(m.chg, 1)}${m.oi_chg != null ? ` · OI ${pct(m.oi_chg,0)}` : ""}</li>`).join("")}</ul></div>`,
+    `<div class="card"><h3>⬇ Live Losers</h3><span class="chip">${esc(LM.time||"")}</span><ul>${(LM.losers||[]).map(m => `<li><b>${esc(m.sym)}</b> ${pct(m.chg, 1)}${m.oi_chg != null ? ` · OI ${pct(m.oi_chg,0)}` : ""}</li>`).join("")}</ul></div>`
   ].join("") : "";
 
   const TH = d.themes || [];
-  $("#themes").innerHTML = TH.length ? TH.map(t => `<div class="card"><h3>${t.side==="up"?"⬆":"⬇"} ${esc(t.industry)}</h3>
-      <span class="chip">${esc(t.time)}</span>
-      <ul>${t.movers.map(m => `<li>${esc(m.name)} ${pct(m.chg, 1)}</li>`).join("")}</ul></div>`).join("")
-    : `<div class="empty">No live sector cluster right now.</div>`;
+  $("#themes").innerHTML = TH.length ? TH.map(t => `<div class="card"><h3>${t.side==="up"?"⬆":"⬇"} ${esc(t.industry)}</h3><span class="chip">${esc(t.time)}</span><ul>${t.movers.map(m => `<li>${esc(m.name)} ${pct(m.chg, 1)}</li>`).join("")}</ul></div>`).join("") : `<div class="empty">No live sector cluster right now.</div>`;
 }
 
 async function loadLogs() {
@@ -258,9 +254,7 @@ async function poll() {
   try {
     const s = await (await fetch("/api/status")).json();
     $("#refresh").disabled = s.running;
-    $("#status").innerHTML = s.running ? `Refreshing: ${esc(s.message)}`
-      : s.error ? `<span class="err">${esc(s.error)}</span>`
-      : `${s.telegram ? `Telegram: ${esc(s.telegram)} · ` : ""}Next scheduled: ${esc(s.next_auto || "20:30 IST")}`;
+    $("#status").innerHTML = s.running ? `Refreshing: ${esc(s.message)}` : s.error ? `<span class="err">${esc(s.error)}</span>` : `${s.telegram ? `Telegram: ${esc(s.telegram)} · ` : ""}Next scheduled: ${esc(s.next_auto || "20:30 IST")}`;
     if ($("#logBox").open) loadLogs();
     if (!s.running && poll.wasRunning) load();
     poll.wasRunning = s.running;
@@ -269,13 +263,7 @@ async function poll() {
 }
 
 $("#logBox").ontoggle = () => { if ($("#logBox").open) loadLogs(); };
-$("#refresh").onclick = async () => {
-  $("#refresh").disabled = true;
-  await fetch("/api/refresh", {method: "POST"});
-  poll.wasRunning = true;
-  poll();
-};
-
+$("#refresh").onclick = async () => { $("#refresh").disabled = true; await fetch("/api/refresh", {method: "POST"}); poll.wasRunning = true; poll(); };
 load(); poll();
 </script>
 </body>

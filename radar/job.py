@@ -484,40 +484,44 @@ def esc(s):
 
 
 def format_pick_line(p):
-    """Exact required format:
-    SYM LONG/SHORT | engine | catalyst one line | entry zone | stop | target | horizon 2-4d | P(move) + expected move | invalidation condition
+    """Readable multi-line Telegram block with all required fields:
+    SYM LONG/SHORT | engine | catalyst | entry zone | stop | target | horizon | P(move) + expected move | invalidation
     """
     ez = p.get("entry_zone") or [p.get("entry"), p.get("entry")]
-    ez_txt = f"{A.inr(ez[0], 2)}-{A.inr(ez[1], 2)}"
-    pm = f"{p['prob_move'] * 100:.0f}%" if p.get("prob_move") is not None else "uncalibrated"
+    ez_txt = f"{A.inr(ez[0], 2)}–{A.inr(ez[1], 2)}"
+    pm = f"{p['prob_move'] * 100:.0f}%" if p.get("prob_move") is not None else "uncal"
     em = A.pct(p.get("expected_move"), 2) if p.get("expected_move") is not None else "n/a"
-    act = f"[{p['action']}] " if p.get("action") else ""
-    return (
-        f"{act}<b>{esc(p['sym'])} {esc(p['direction'])}</b> | {esc(p['engine'])} | "
-        f"{esc(p['catalyst'])} | entry {ez_txt} | stop {A.inr(p.get('stop'), 2)} | "
-        f"target {A.inr(p.get('target'), 2)} | horizon {p.get('horizon', 3)}d | "
-        f"P={pm} exp {em} | inv: {esc(p.get('invalidation', ''))}"
-    )
+    dir_emoji = "🟢" if p.get("direction") == "LONG" else "🔴"
+    act_map = {"ENTER": "✅ ENTER", "WAIT": "⏳ WAIT", "DROP": "❌ DROP"}
+    act = f" · {act_map.get(p['action'], esc(p['action']))}" if p.get("action") else ""
+    lines = [
+        f"{dir_emoji} <b>{esc(p['sym'])} {esc(p['direction'])}</b> · <code>{esc(p['engine'])}</code>{act}",
+        f"📰 {esc(p['catalyst'])}",
+        f"📍 Entry: {ez_txt}  |  🛑 Stop: {A.inr(p.get('stop'), 2)}  |  🎯 Target: {A.inr(p.get('target'), 2)}",
+        f"⏱️ {p.get('horizon', 3)}d  |  📈 P={pm} (exp {em})",
+        f"⚠️ Inv: {esc(p.get('invalidation', ''))}",
+    ]
+    if p.get("confirm_reason"):
+        lines.append(f"↳ {esc(p['confirm_reason'])}")
+    return "\n".join(lines)
 
 
 def telegram_text(r):
     url = os.getenv("DASHBOARD_URL", "http://localhost:8379")
     slot = r.get("slot") or "evening"
-    mode = "PAPER" if r.get("paper_trade", True) else "LIVE"
-    L = [f"📡 <b>NSE F&amp;O Momentum ({mode})</b> · {SLOT_LABEL.get(slot, slot)} | {r['generated_at']}"]
+    mode = "PAPER" if r.get("paper_trade", False) else "LIVE"
+    L = [f"📡 <b>NSE F&amp;O Momentum ({mode})</b>\n🕒 {SLOT_LABEL.get(slot, slot)} · {r['generated_at']}"]
     fr = r.get("freshness") or {}
     if fr.get("stale"):
-        L.append(f"⚠️ <b>STALE DATA</b>: {esc('; '.join(fr.get('reasons') or ['stale']))} — NO ENTER emitted.")
+        L.append(f"\n⚠️ <b>STALE DATA</b>: {esc('; '.join(fr.get('reasons') or ['stale']))}\nNo ENTER signals emitted.")
 
     top5 = (r.get("top5") or [])[:5]
     if r.get("abstain") or not top5:
-        L.append("\n🛑 <b>NO TRADE</b> — No F&amp;O setup clears threshold / freshness gate.")
+        L.append("\n🛑 <b>NO TRADE</b>\nNo F&amp;O setup cleared threshold / freshness gate.")
     else:
         L.append(f"\n🎯 <b>Top {len(top5)} Picks</b> (for {esc(r.get('for_session') or 'next session')})")
         for p in top5:
-            L.append("• " + format_pick_line(p))
-            if p.get("confirm_reason"):
-                L.append(f"  ↳ {esc(p['confirm_reason'])}")
+            L.append("\n" + format_pick_line(p))
 
     sc = r.get("scorecard") or []
     if sc:
@@ -525,27 +529,35 @@ def telegram_text(r):
         for row in sc[:5]:
             pnl = A.pct(row.get("net_ret"), 2) if row.get("net_ret") is not None else "n/a"
             ex = A.pct(row.get("excess_vs_nifty"), 2) if row.get("excess_vs_nifty") is not None else "n/a"
+            de = "🟢" if row.get("direction") == "LONG" else "🔴"
+            ae = {"ENTER": "✅", "WAIT": "⏳", "DROP": "❌"}.get(row.get("action"), "•")
             L.append(
-                f"• {esc(row['sym'])} {esc(row['direction'])} [{esc(row['action'])}] "
-                f"entry {A.inr(row.get('entry'), 2)} → {A.inr(row.get('current'), 2)} | net {pnl} | exNifty {ex}"
+                f"{de} <b>{esc(row['sym'])}</b> {ae} {esc(row['action'])} · "
+                f"{A.inr(row.get('entry'), 2)} → {A.inr(row.get('current'), 2)}\n"
+                f"   Net: {pnl}  |  vs Nifty: {ex}"
             )
 
     ts = r.get("track_summary")
     if ts:
         L.append(
-            f"\n📊 <b>Paper Tracker</b>: {ts['n']} closed · {ts['win_rate'] * 100:.0f}% win · "
-            f"net avg {A.pct(ts['avg_net'], 2)} · exNifty {A.pct(ts.get('excess_vs_nifty'), 2)} · {ts['open']} open"
+            f"\n📊 <b>Tracker</b>\n"
+            f"• {ts['n']} closed ({ts['win_rate'] * 100:.0f}% win) · {ts['open']} open\n"
+            f"• Avg net: {A.pct(ts['avg_net'], 2)}  |  vs Nifty: {A.pct(ts.get('excess_vs_nifty'), 2)}"
         )
 
     av = r.get("avoid") or []
     if av:
-        L.append("\n⛔ <b>Avoid / Already Moved</b>: " + ", ".join(f"{esc(a['sym'])} ({esc(a['reason'])})" for a in av[:6]))
+        L.append("\n⛔ <b>Avoid / Already Moved</b>")
+        for a in av[:5]:
+            L.append(f"• <b>{esc(a['sym'])}</b> — {esc(a['reason'])}")
 
     wt = r.get("watch") or []
     if wt:
-        L.append("\n👀 <b>Pre-Results WATCH (no BUY)</b>: " + ", ".join(f"{esc(w['sym'])} ({esc(w['results_date'])})" for w in wt[:8]))
+        L.append("\n👀 <b>Pre-Results WATCH (no BUY)</b>")
+        for w in wt[:6]:
+            L.append(f"• <b>{esc(w['sym'])}</b> ({esc(w['results_date'])})")
 
-    L.append(f"\n🔗 Dashboard: {url}")
+    L.append(f"\n🔗 {url}")
     return "\n".join(L)
 
 

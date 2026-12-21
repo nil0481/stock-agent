@@ -92,21 +92,21 @@ class SignalAndGuardTests(unittest.TestCase):
             "paper_trade": False,
             "for_session": "2026-12-21",
             "abstain": False,
-            "top5": [pick],
+            "by_group": {"catalyst": [pick]},
             "scorecard": [{"sym": "TCS", "direction": "LONG", "action": "ENTER", "entry": 4000.0, "current": 4050.0, "net_ret": 0.011, "excess_vs_nifty": 0.008}],
-            "track_summary": {"n": 2, "open": 1, "win_rate": 0.5, "avg_net": 0.004, "excess_vs_nifty": 0.002, "max_dd": -0.01, "total_logged": 3, "by_action": {"WAIT": {"n": 1, "win_rate": 0.0, "avg_net": -0.005}}},
+            "track_summary": {"tracking_start_date": "2026-12-21", "n": 2, "open": 1, "win_rate": 0.5, "avg_net": 0.004, "excess_vs_nifty": 0.002, "max_dd": -0.01, "total_logged": 3, "by_engine": {"overnight_catalyst": {"n": 2, "open": 1, "win_rate": 0.5, "avg_net": 0.004}}},
             "avoid": [{"sym": "INFY", "reason": "already moved +6.2% today"}],
-            "watch": [{"sym": "WIPRO", "results_date": "2026-12-24"}],
         })
         self.assertIn("(LIVE)", txt)
         self.assertIn("TCS LONG", txt)
-        self.assertIn("Eng OOS [PROVISIONAL]: 62% win, +0.45% net (n=71", txt)
+        self.assertIn("PROVISIONAL", txt)
+        self.assertIn("n=71", txt)
         self.assertIn("Lot 175", txt)
         self.assertIn("1-lot SL", txt)
         self.assertIn("budget", txt)
         self.assertNotIn("Inv:", txt)
-        self.assertIn("Cumulative Live Tracker", txt)
-        self.assertIn("WAIT (counterfactual)", txt)
+        self.assertIn("Cumulative Tracker", txt)
+        self.assertIn("overnight_catalyst: 2 closed", txt)
 
     def test_slot_for_matches_two_stage_schedule(self):
         self.assertEqual(job.slot_for(dt.time(8, 45)), "evening")

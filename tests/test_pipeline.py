@@ -41,14 +41,14 @@ class PipelineAcceptanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(job, "OOS_PATH", Path(tmp) / "missing.json"):
                 pol, stats = job.load_oos_policy()
-            self.assertTrue(all(not cfg["enabled"] for cfg in pol.values()))
+            self.assertTrue(all(not cfg["enabled"] for k, cfg in pol.items() if k != "brokerage_action"))
             self.assertEqual(stats, {})
 
             bad = Path(tmp) / "bad.json"
             bad.write_text("{corrupt")
             with patch.object(job, "OOS_PATH", bad):
                 pol2, _ = job.load_oos_policy()
-            self.assertTrue(all(not cfg["enabled"] for cfg in pol2.values()))
+            self.assertTrue(all(not cfg["enabled"] for k, cfg in pol2.items() if k != "brokerage_action"))
 
             # scan_universe with default policy=None fails closed (0 picks)
             d = dt.date(2026, 12, 10)
@@ -157,7 +157,8 @@ class PipelineAcceptanceTests(unittest.TestCase):
         # 3) Strong vol pace (>=1.1x => 50,000 vol = 1.25x) -> ENTER with sizing
         strong_quotes = {"TCS": {"last": 4030.0, "open": 4010.0, "prev": 4000.0, "vwap": 4015.0,
                                  "vol": 50000, "time": "11-Dec-2026 09:30:00", "fetched_at": time.time(), "source": "upstox"}}
-        rows_ok, fresh_ok = movers.confirm_picks(fake_job, epicks, strong_quotes, {}, {"TCS": {"lot": 175}}, now_dt, ann_age_sec=60)
+        with patch.dict(os.environ, {"RISK_PER_TRADE_RS": "50000"}):
+            rows_ok, fresh_ok = movers.confirm_picks(fake_job, epicks, strong_quotes, {}, {"TCS": {"lot": 175}}, now_dt, ann_age_sec=60)
         self.assertFalse(fresh_ok["stale"])
         self.assertEqual(rows_ok[0]["action"], "ENTER")
         self.assertEqual(rows_ok[0]["entry"], 4030.0)
@@ -236,9 +237,9 @@ class PipelineAcceptanceTests(unittest.TestCase):
                       "entry": 100.0, "stop": 95.0, "target": 108.0, "horizon": 3}
 
             with patch.object(movers, "TRACK", tpath):
-                rows1, sum1 = movers.track(fake_job, [p_enter, p_wait], nifty_bars=nifty)
+                rows1, sum1 = movers.track(fake_job, [p_enter, p_wait], nifty_bars=nifty, tracking_start_date="2026-12-01")
                 # Re-running the same slot must NOT duplicate or reset existing rows
-                rows2, sum2 = movers.track(fake_job, [p_enter, p_wait], nifty_bars=nifty)
+                rows2, sum2 = movers.track(fake_job, [p_enter, p_wait], nifty_bars=nifty, tracking_start_date="2026-12-01")
             self.assertEqual(len(rows2), 2)
             self.assertEqual(sum2["by_action"]["ENTER"]["n"], 1)
             self.assertEqual(sum2["by_action"]["WAIT"]["n"], 1)

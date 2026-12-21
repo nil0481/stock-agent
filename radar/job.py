@@ -342,9 +342,44 @@ class Job:
                     self, epicks, live_quotes, live_oi_map, fo_bhav_today, self.now, ann_age_sec=ann_age_sec
                 )
             else:
+                self.notes.append("No prior 20:30 evening_picks.json found; running live F&O scan")
+                if self.n.upstox:
+                    try:
+                        live_quotes = self.n.upstox.bulk_quotes(list(stocks.keys()), ttl=60)
+                    except Exception:
+                        live_quotes = {}
+                try:
+                    live_oi_map = self.n.live_oi_spurts(ttl=60) or {}
+                except Exception:
+                    live_oi_map = {}
                 freshness = movers.check_freshness(
-                    self.now, live_quotes=None, prev_bhav=fo_bhav_today, ann_age_sec=ann_age_sec, require_live=False
+                    self.now, live_quotes=live_quotes, live_oi=live_oi_map,
+                    prev_bhav=fo_bhav_today, ann_age_sec=ann_age_sec, require_live=in_mkt,
                 )
+                last_close_dt = dt.datetime.combine(
+                    dt.date.fromisoformat(as_of_close) if as_of_close else self.prev_trading_day(self.today), dt.time(15, 30)
+                )
+                llm_exts = self._extract_recent_catalysts(stocks, last_close_dt)
+                evening_scan = E.scan_universe(
+                    stocks, self.ind_of, nifty_bars,
+                    as_of_dt=self.now,
+                    prev_session_close=last_close_dt,
+                    fo_bhav_today=fo_bhav_today,
+                    fo_bhav_prev=fo_bhav_prev,
+                    eq_bhav_today=eq_bhav_today,
+                    deliv_hist_map=deliv_hist_map,
+                    upcoming_bm=upcoming_bm,
+                    policy=policy,
+                    llm_extractions=llm_exts,
+                    btst_live_quotes=live_quotes if in_mkt else None,
+                )
+                _attach_oos_expectations(evening_scan["picks"], oos_stats)
+                if not freshness["stale"] and evening_scan["picks"]:
+                    confirm_rows, freshness = movers.confirm_picks(
+                        self, evening_scan["picks"], live_quotes, live_oi_map, fo_bhav_today, self.now, ann_age_sec=ann_age_sec
+                    )
+                else:
+                    confirm_rows = evening_scan["picks"]
 
         elif slot == "btst":
             self.progress("Running 14:45 BTST Scan")

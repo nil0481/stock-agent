@@ -43,19 +43,21 @@ class SignalAndGuardTests(unittest.TestCase):
         self.assertEqual(A.signal_from("B", {"total": 68, "momentum": 10}, {}), "WATCH")
         self.assertEqual(A.signal_from("D", {"total": 50, "momentum": 8}, {}), "WATCH")
 
-    def test_judge_dossiers_validates_numbers_and_caches(self):
-        items = [{"id": "DELHIVERY", "text": "Delhivery 10d +6.5%, PAT +27% QoQ, claimant Rs. 51.88 cr."}]
+    def test_extract_catalysts_validates_numbers_and_caches(self):
+        items = [{"id": "DELHIVERY", "text": "Delhivery awarded order worth Rs. 51.88 cr over 24 months from NHAI."}]
         bad = Mock()
-        bad.json.return_value = {"choices": [{"message": {"content": '[{"id":"DELHIVERY","verdict":"bullish","conviction":"medium","material":true,"line":"Stock up 99%."}]'}, "finish_reason": "stop"}]}
+        bad.json.return_value = {"choices": [{"message": {"content": '[{"id":"DELHIVERY","event_type":"order","direction":"positive","amount_cr":999,"timeline":"24 months","counterparty":"NHAI","guidance":"none","material":true,"summary":"Won Rs. 999 cr order."}]'}, "finish_reason": "stop"}]}
         good = Mock()
-        good.json.return_value = {"choices": [{"message": {"content": '[{"id":"DELHIVERY","verdict":"bullish","conviction":"medium","material":true,"line":"Claimant for Rs. 51.88 cr with PAT +27% QoQ and 10d +6.5% trend."}]'}, "finish_reason": "stop"}]}
+        good.json.return_value = {"choices": [{"message": {"content": '[{"id":"DELHIVERY","event_type":"order","direction":"positive","amount_cr":51.88,"timeline":"24 months","counterparty":"NHAI","guidance":"none","material":true,"summary":"Won Rs. 51.88 cr NHAI order over 24 months."}]'}, "finish_reason": "stop"}]}
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"FREEMODEL_API_KEY": "k1", "OPENAI_API_KEY": "k2"}, clear=True), \
                  patch.object(llm, "_cache", {}), \
                  patch.object(llm, "CACHE_FILE", Path(tmp) / "c.json"), \
                  patch.object(llm.requests, "post", side_effect=[bad, good]):
-                res = llm.judge_dossiers(items)
-        self.assertEqual(res["DELHIVERY"]["verdict"], "bullish")
+                res = llm.extract_catalysts(items)
+        self.assertEqual(res["DELHIVERY"]["event_type"], "order")
+        self.assertAlmostEqual(res["DELHIVERY"]["amount_cr"], 51.88)
+        self.assertEqual(res["DELHIVERY"]["counterparty"], "NHAI")
         self.assertTrue(res["DELHIVERY"]["material"])
 
     def test_telegram_text_caps_total_predictions_at_10(self):
@@ -131,7 +133,7 @@ class SignalAndGuardTests(unittest.TestCase):
         j.n.live_oi_spurts.return_value = {"data": {"CUB": {"doi": 0.06}}}
         j.n.news_10d.return_value = ["Fri 04 Dec 09:35: Investec downgrades City Union Bank to Hold, cuts target to Rs 245"]
         j.n.live_quote.return_value = {"last": 220.0, "chg": -0.025, "open": 224.8, "prev": 225.4, "time": "04-Dec-2026 13:00:00"}
-        with patch.object(llm, "judge_dossiers", return_value={"CUB": {"verdict": "bearish", "conviction": "high", "material": True, "line": "Investec downgraded to Hold on gold-loan slowdown."}}):
+        with patch.object(llm, "extract_catalysts", return_value={"CUB": {"event_type": "rating", "direction": "negative", "amount_cr": None, "timeline": None, "counterparty": "Investec", "guidance": "none", "material": True, "summary": "Investec downgraded to Hold on gold-loan slowdown."}}):
             sigs = j.live_news_signals(set())
         self.assertEqual(len(sigs), 1)
         self.assertEqual(sigs[0]["sym"], "CUB")
@@ -156,7 +158,7 @@ class SignalAndGuardTests(unittest.TestCase):
         j.n = Mock()
         j.n.fo_movers.return_value = {"time": "04-Dec-2026 13:30:00", "gainers": [{"sym": "BANKINDIA", "chg": 0.046, "ltp": 168.4}], "losers": []}
         j.n.live_oi_spurts.return_value = {"data": {"BANKINDIA": {"doi": 0.05}}}
-        with patch.object(llm, "judge_dossiers", return_value={}):
+        with patch.object(llm, "extract_catalysts", return_value={}):
             sigs = j.live_news_signals(set())
         self.assertEqual(sigs, [])
         self.assertTrue(any("skipped BUY chase" in msg for msg in j.filtered_events))

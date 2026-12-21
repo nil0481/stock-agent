@@ -523,7 +523,7 @@ class Job:
 
         if not cands:
             return []
-        judged = llm.judge_dossiers([{"id": c["id"], "text": c["dossier"]} for c in cands])
+        judged = llm.extract_catalysts([{"id": c["id"], "text": c["dossier"]} for c in cands])
         bear_kw = re.compile(r"\b(downgrad\w*|cuts?\s+target|reduces?\s+target|slashed\s+target|sell\s+rating|underperform)\b", re.I)
         bull_kw = re.compile(r"\b(upgrad\w*|raises?\s+target|hikes?\s+target|top\s+picks?|buy\s+rating|outperform)\b", re.I)
         out = []
@@ -535,9 +535,9 @@ class Job:
             if j:
                 if not j.get("material"):
                     continue
-                if is_up and j.get("verdict") != "bullish":
+                if is_up and j.get("direction") != "positive":
                     continue
-                if not is_up and j.get("verdict") != "bearish":
+                if not is_up and j.get("direction") != "negative":
                     continue
             else:
                 joined = " | ".join(fresh)
@@ -554,15 +554,15 @@ class Job:
             if not is_up and qf.get("strong_qtr") and (doi or 0) < 0.05 and chg > -0.04:
                 continue
             if is_up:
-                sig = "STRONG BUY" if (chg >= 0.04 or (doi or 0) >= 0.05 or j.get("conviction") == "high") else "BUY"
+                sig = "STRONG BUY" if (chg >= 0.04 or (doi or 0) >= 0.05 or j.get("guidance") == "raised") else "BUY"
                 kind = "news"
             else:
-                sig = "STRONG SELL" if (chg <= -0.04 and ((doi or 0) >= 0.05 or j.get("conviction") == "high")) else "SELL"
+                sig = "STRONG SELL" if (chg <= -0.04 and ((doi or 0) >= 0.05 or j.get("guidance") == "cut")) else "SELL"
                 kind = "news-short"
             lv = A.levels(sig, dict(t, close=q["last"]))
             if not lv:
                 continue
-            why_txt = j.get("line") or fresh[0]
+            why_txt = j.get("summary") or fresh[0]
             out.append({
                 "signal": sig, "name": x["name"], "sym": s, **lv,
                 "kind": kind, "horizon": movers.HORIZON[kind],
@@ -628,7 +628,7 @@ class Job:
             })
             items.append({"id": str(i), "text": dossier})
 
-        judged = llm.judge_dossiers(items)
+        judged = llm.extract_catalysts(items)
         dropped = list(getattr(self, "filtered_events", []))
         out = []
         for e in enriched:
@@ -636,16 +636,14 @@ class Job:
             x = self.stocks[s]
             t = A.tech(x["bars"])
             j = judged.get(e["id"], {})
-            if j.get("material") is False or j.get("verdict") == "neutral":
-                dropped.append(f"{x['name']}: {j.get('line') or e['a'].get('desc')} (10d context: not price-moving)")
+            if j.get("material") is False or j.get("direction") == "neutral":
+                dropped.append(f"{x['name']}: {j.get('summary') or e['a'].get('desc')} (10d context: not price-moving)")
                 continue
-            llm_sent = {"bullish": "pos", "bearish": "neg"}.get(j.get("verdict"))
+            llm_sent = {"positive": "pos", "negative": "neg"}.get(j.get("direction"))
             if llm_sent:
                 e["sent"] = llm_sent
-                if j.get("conviction") == "high":
+                if j.get("guidance") in ("raised", "cut"):
                     e["strength"] = max(e["strength"], 3)
-                elif j.get("conviction") == "low":
-                    e["strength"] = 1
 
             ri = A.reaction_index(x["bars"], e["when"])
             since_ev = A.chain_ret(x["bars"], ri, len(x["bars"]) - ri) if ri is not None else None
@@ -676,7 +674,7 @@ class Job:
                 "kind": "news", "horizon": movers.HORIZON["news"],
                 "trigger": f"{e['a'].get('desc')} ({e['when']:%d %b %H:%M})",
                 "event_date": f"{e['when']:%a %d %b %Y, %H:%M}", "event_kind": e["a"].get("desc") or "Filing",
-                "why": j.get("line") or fallback, "reaction": note,
+                "why": j.get("summary") or fallback, "reaction": note,
                 "source": e["a"].get("attchmntFile"),
             })
         self.filtered_events = dropped

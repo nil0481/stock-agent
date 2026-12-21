@@ -194,22 +194,45 @@ def one_liners(items):
     return out
 
 
-DOSSIER_PROMPT = (
-    "Judge each NSE F&O stock for a 1-3 day futures trade using its 10-day NSE filings, 10-day news & brokerage "
-    "ratings, quarterly YoY/QoQ financials, price/OI trend, and these backtested rules (May-Nov 2026):\n"
-    "- Negative NSE filings (litigation/demand) only drop when price confirms down (<= -1.5%); if the company is the "
-    "claimant or the stock rose after the filing or has strong uptrend + Buy ratings, do NOT rate bearish.\n"
-    "- Positive deals/acquisitions only follow through when price confirms up; if the market sells off heavily, rate bearish/neutral.\n"
-    "- Fresh short buildup (down >2% + OI >+5%) above 50-DMA without strong YoY+QoQ growth has 68-77% 3d short win rate.\n"
-    "- Deep 5-day pullback (<-5%) above 50-DMA without short buildup has 53-86% 3d bounce win rate.\n"
-    "- Prior-day OI surge (>+5%) breaking up >=+1.5% at open has 57-73% 3d win rate (strongest with YoY+QoQ growth).\n"
-    "- Fresh brokerage downgrades/target cuts or sector shocks confirmed by >=2% intraday drop and OI buildup are bearish; fresh brokerage upgrades/top picks on unextended stocks (+1.5% to +3.5%) are bullish. Routine credit-rating reaffirmations, payment-network PR, investor meets, or clickbait SEO listicles are NOT material (`material:false`).\n"
-    "Use ONLY facts provided; never invent numbers. Return only a JSON list of "
-    '{"id":..., "verdict":"bullish"|"bearish"|"neutral", "conviction":"high"|"medium"|"low", "material":true|false, "line":"<=22 words"}.\n\n'
+EXTRACT_PROMPT = (
+    "Extract ONLY factual fields from each Indian exchange filing/announcement. "
+    "Do NOT predict stock price direction or give trade advice; classify factual event polarity only. "
+    "Never invent numbers, amounts, timelines, or counterparties not present in the input. "
+    "Return ONLY a JSON list of objects with keys:\n"
+    '{"id": str, "event_type": "order"|"regulatory"|"rating"|"guidance"|"mna"|"litigation"|"governance"|"corporate"|"other", '
+    '"direction": "positive"|"negative"|"neutral", "amount_cr": number|null, '
+    '"timeline": str|null, "counterparty": str|null, '
+    '"guidance": "raised"|"cut"|"maintained"|"none", "material": true|false, '
+    '"summary": "<=20 words plain English fact"}.\n\n'
 )
 
+_EVENT_TYPES = {"order", "regulatory", "rating", "guidance", "mna", "litigation", "governance", "corporate", "other"}
+_GUIDANCE_VALS = {"raised", "cut", "maintained", "none"}
 
-def _has_verdicts(text, chunk):
+
+def _amount_in_src(val, src):
+    if val is None:
+        return True
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return False
+    if num < 0:
+        return False
+    raw_nums = []
+    for n in NUM.findall(src):
+        try:
+            raw_nums.append(float(n.replace(",", "")))
+        except ValueError:
+            continue
+    for r in raw_nums:
+        for scale in (1.0, 0.01, 0.1, 100.0, 1e-7):  # cr, lakh->cr, mn->cr, bn->cr, Rs->cr
+            if abs(r * scale - num) <= max(0.05, 0.01 * max(num, 1.0)):
+                return True
+    return False
+
+
+def _has_extractions(text, chunk):
     sources = {str(x["id"]): x["text"] for x in chunk}
     valid_ids = set()
     for raw in re.findall(r"\{[^{}]*\}", text):
@@ -220,32 +243,43 @@ def _has_verdicts(text, chunk):
         rid = str(row.get("id", "")).strip()
         if rid not in sources:
             continue
-        line = row.get("line")
-        verdict = str(row.get("verdict", "")).strip().lower()
-        conv = str(row.get("conviction", "")).strip().lower()
+        src = sources[rid]
+        summary = row.get("summary")
+        ev_type = str(row.get("event_type", "")).strip().lower()
+        direction = str(row.get("direction", "")).strip().lower()
+        guidance = str(row.get("guidance", "none")).strip().lower()
         material = row.get("material")
         if isinstance(material, str):
             material = material.strip().lower()
             if material in ("true", "false"):
                 material = material == "true"
-        if (not isinstance(line, str) or not line.strip()
-                or not _numbers_ok(line, sources[rid])
-                or verdict not in ("bullish", "bearish", "neutral")
-                or conv not in ("high", "medium", "low")
-                or not isinstance(material, bool)):
+        timeline = row.get("timeline")
+        counterparty = row.get("counterparty")
+        amt = row.get("amount_cr")
+        if (
+            not isinstance(summary, str) or not summary.strip()
+            or not _numbers_ok(summary, src)
+            or (isinstance(timeline, str) and not _numbers_ok(timeline, src))
+            or (isinstance(counterparty, str) and not _numbers_ok(counterparty, src))
+            or not _amount_in_src(amt, src)
+            or ev_type not in _EVENT_TYPES
+            or direction not in ("positive", "negative", "neutral")
+            or guidance not in _GUIDANCE_VALS
+            or not isinstance(material, bool)
+        ):
             return False
         valid_ids.add(rid)
     return valid_ids == sources.keys()
 
 
-def judge_dossiers(items):
-    """items: [{id, text}] -> {id: {verdict, conviction, material, line}}. Batched and cached."""
+def extract_catalysts(items):
+    """Structured fact extractor ONLY (amount, timeline, counterparty, guidance). Never judges trade verdicts."""
     if not enabled() or not items:
         return {}
     out, todo = {}, []
     for x in items:
-        text = x["text"][:2200]
-        hit = _get(_key("dossier_v5", text))
+        text = x["text"][:2500]
+        hit = _get(_key("extract_v1", text))
         if hit is not None:
             STATS["cached"] += 1
             out[x["id"]] = hit
@@ -254,10 +288,13 @@ def judge_dossiers(items):
     obj = re.compile(r"\{[^{}]*\}")
     for i in range(0, len(todo), 4):
         chunk = todo[i:i + 4]
-        prompt = DOSSIER_PROMPT + json.dumps(chunk, ensure_ascii=False)
+        prompt = EXTRACT_PROMPT + json.dumps(chunk, ensure_ascii=False)
         try:
-            txt = _chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}], 1800,
-                        validate=lambda text: _has_verdicts(text, chunk))
+            txt = _chat(
+                [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
+                1800,
+                validate=lambda text: _has_extractions(text, chunk),
+            )
         except Exception:
             continue
         for raw in obj.findall(txt):
@@ -269,21 +306,31 @@ def judge_dossiers(items):
             src = next((x["text"] for x in chunk if str(x["id"]) == rid), "")
             if not src:
                 continue
-            line = (row.get("line") or "").strip()
-            verdict = str(row.get("verdict", "")).lower()
-            conv = str(row.get("conviction", "")).lower()
+            summary = (row.get("summary") or "").strip()
+            ev_type = str(row.get("event_type", "other")).strip().lower()
+            direction = str(row.get("direction", "neutral")).strip().lower()
+            guidance = str(row.get("guidance", "none")).strip().lower()
             material = row.get("material")
             if isinstance(material, str):
                 material = material.strip().lower() == "true"
+            amt = row.get("amount_cr")
+            try:
+                amt = float(amt) if amt is not None else None
+            except (TypeError, ValueError):
+                amt = None
             res = {
-                "line": line if line and _numbers_ok(line, src) else None,
-                "verdict": verdict if verdict in ("bullish", "bearish", "neutral") else None,
-                "conviction": conv if conv in ("high", "medium", "low") else "medium",
-                "material": material if isinstance(material, bool) else None,
+                "event_type": ev_type if ev_type in _EVENT_TYPES else "other",
+                "direction": direction if direction in ("positive", "negative", "neutral") else "neutral",
+                "amount_cr": amt if _amount_in_src(amt, src) else None,
+                "timeline": row.get("timeline") if (not row.get("timeline") or _numbers_ok(str(row.get("timeline")), src)) else None,
+                "counterparty": row.get("counterparty") if (not row.get("counterparty") or _numbers_ok(str(row.get("counterparty")), src)) else None,
+                "guidance": guidance if guidance in _GUIDANCE_VALS else "none",
+                "material": material if isinstance(material, bool) else False,
+                "summary": summary if summary and _numbers_ok(summary, src) else None,
             }
             out[rid] = res
-            if res["verdict"]:
-                _put(_key("dossier_v5", src), res)
+            if res["summary"]:
+                _put(_key("extract_v1", src), res)
     return out
 
 

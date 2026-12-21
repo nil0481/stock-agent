@@ -1,7 +1,8 @@
-"""Scoring, event classification, signals and backtest. Pure functions over NSE data."""
+"""Scoring, event classification, split/OI normalization, and technical features. Pure functions over NSE/Upstox data."""
 import re
 import statistics as st
 import datetime as dt
+
 
 # ---------------------------------------------------------------- formatting
 def inr(x, dec=0):
@@ -44,13 +45,16 @@ ROUTINE = (
     "esop", "esos", "employee stock", "registrar", "rta", "kyc", "secretarial compliance",
     "book closure", "record date", "investor presentation", "shareholders meeting", "agm", "postal ballot",
     "change in director", "appointment of", "re-appointment", "clarification - financial results",
-    "copy of", "outcome of board meeting", "financial result", "press release", "appointment",
+    "copy of", "outcome of board meeting", "financial result", "appointment",
     "change in management", "cessation", "change in directorate", "change in key managerial",
     "allotment of securities", "allotment of", "takeover regulations", "sast", "pledge", "encumbrance",
-    "issue of securities", "debt securities", "commercial paper", "non-convertible", "record date",
+    "issue of securities", "debt securities", "commercial paper", "non-convertible",
 )
-RELIEF = ("approved the resolution plan", "approval of resolution plan", "stayed", "stay on", "stay order", "set aside", "quashed", "revoked the", "withdrawn the direction",
-          "favourable order", "in favour of the company", "allowed the appeal")
+RELIEF = (
+    "approved the resolution plan", "approval of resolution plan", "stayed", "stay on",
+    "stay order", "set aside", "quashed", "revoked the", "withdrawn the direction",
+    "favourable order", "in favour of the company", "allowed the appeal",
+)
 STRONG_NEG = (
     "closure of manufacturing", "closure direction", "directing closure", "stop production",
     "sebi order", "search and seizure", "search operation", "income tax search", "forensic audit",
@@ -58,29 +62,37 @@ STRONG_NEG = (
     "default in payment", "default in repayment", "insolvency", "admitted by nclt", "warning letter",
     "import alert", "official action indicated", "enforcement directorate", "suspension of operations",
     "fire at", "fire broke", "explosion", "plant shutdown", "cancellation of licence", "licence cancelled",
+    "guidance cut", "lowered guidance", "cuts guidance", "downgraded",
 )
 NEG = (
-    "penalty of", "penalty imposed", "imposed a penalty", "demand order", "tax demand", "gst demand", "show cause", "show-cause", "downgrade",
-    "outlook revised to negative", "workers strike", "labour strike", "went on strike", "lockout", "termination of contract", "cancellation of order",
+    "penalty of", "penalty imposed", "imposed a penalty", "demand order", "tax demand", "gst demand",
+    "show cause", "show-cause", "downgrade", "outlook revised to negative", "workers strike",
+    "labour strike", "went on strike", "lockout", "termination of contract", "cancellation of order",
     "litigation", "adverse", "resignation of chief executive", "resignation of chief financial",
-    "resignation of managing director", "resignation of ceo", "resignation of cfo", "resigned as ceo",
-    "resigned as cfo", "action(s) taken or orders passed",
+    "resignation of managing director", "resignation of ceo", "resignation of cfo",
+    "resigned as ceo", "resigned as cfo", "action(s) taken or orders passed",
 )
 STRONG_POS = (
     "letter of award", "letter of acceptance", "highest ever", "record order", "buyback", "buy back",
-    "bonus issue", "rating upgrade", "upgraded", "establishment inspection report", "eir", "no action indicated",
-    "voluntary action indicated", "final approval", "acquisition of",
+    "bonus issue", "rating upgrade", "upgraded", "establishment inspection report", "eir",
+    "no action indicated", "voluntary action indicated", "final approval", "acquisition of",
+    "raises guidance", "raised guidance", "guidance raised", "upward revision",
 )
 POS = (
-    "bagging", "receiving of orders", "order worth", "order for", "orders worth", "contract", "award of",
-    "commissioning", "capacity addition", "commercial production", "launch", "partnership", "mou",
-    "usfda approval", "approval from usfda", "regulatory approval", "received approval", "expansion",
-    "new plant", "joint venture",
+    "bagging", "receiving of orders", "order worth", "order for", "orders worth", "award of",
+    "commissioning", "capacity addition", "commercial production", "usfda approval",
+    "approval from usfda", "regulatory approval", "received approval", "expansion",
+    "new plant", "joint venture", "strategic partnership",
 )
-GOVERNANCE = ("sebi order", "forensic audit", "fraud", "auditor has resigned", "resignation of statutory auditor",
-              "resignation of auditor", "default in payment", "default in repayment", "enforcement directorate",
-              "insolvency")
-AMOUNT = re.compile(r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)(?:\s*(crore|crores|cr|lakh|lakhs|million|mn|billion|bn)\b)?", re.I)
+GOVERNANCE = (
+    "sebi order", "forensic audit", "fraud", "auditor has resigned",
+    "resignation of statutory auditor", "resignation of auditor",
+    "default in payment", "default in repayment", "enforcement directorate", "insolvency",
+)
+AMOUNT = re.compile(
+    r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)(?:\s*(crore|crores|cr|lakh|lakhs|million|mn|billion|bn)\b)?",
+    re.I,
+)
 
 
 def amount_cr(text):
@@ -96,9 +108,33 @@ def amount_cr(text):
                 continue  # ignore tiny rupee references without unit (e.g. face value Rs.10)
             v = v / 1e7
         else:
-            v = v if u.startswith("cr") else v / 100 if u.startswith("lakh") else v / 10 if u in ("million", "mn") else v * 100
+            v = (
+                v if u.startswith("cr")
+                else v / 100 if u.startswith("lakh")
+                else v / 10 if u in ("million", "mn")
+                else v * 100
+            )
         best = max(best or 0, v)
     return best
+
+
+def materiality(amt_cr, mcap_cr=None, annual_rev_cr=None):
+    """Score announcement rupee value against market cap AND annual revenue."""
+    if amt_cr is None or amt_cr <= 0:
+        return {"amt_cr": amt_cr, "pct_mcap": None, "pct_rev": None, "tier": None}
+    pct_mcap = (amt_cr / mcap_cr) if (mcap_cr and mcap_cr > 0) else None
+    pct_rev = (amt_cr / annual_rev_cr) if (annual_rev_cr and annual_rev_cr > 0) else None
+    if (pct_mcap is not None and pct_mcap >= 0.02) or (pct_rev is not None and pct_rev >= 0.05):
+        tier = "high"
+    elif (pct_mcap is not None and pct_mcap >= 0.005) or (pct_rev is not None and pct_rev >= 0.01):
+        tier = "medium"
+    elif (pct_mcap is not None and pct_mcap >= 0.001) or (pct_rev is not None and pct_rev >= 0.002):
+        tier = "low"
+    elif pct_mcap is not None or pct_rev is not None:
+        tier = "trivial"
+    else:
+        tier = None
+    return {"amt_cr": amt_cr, "pct_mcap": pct_mcap, "pct_rev": pct_rev, "tier": tier}
 
 
 _PAT = {}
@@ -112,7 +148,7 @@ def _has(words, text):
         for m in p.finditer(text):
             before = text[max(0, m.start() - 80):m.start()]
             if re.search(r"\b(not|no|neither|nor|without|never)\b", before):
-                continue  # negated boilerplate, e.g. "not debarred ... by any SEBI order"
+                continue
             return k
     return None
 
@@ -152,6 +188,61 @@ def is_split_bar(b):
     return bool(o and pc and c and abs(o / pc - 1) > 0.25 and abs(c / o - 1) < 0.15)
 
 
+def adjust_splits(bars):
+    """Back-adjust unadjusted OHLC bars across corporate-action split/bonus discontinuities."""
+    if not bars:
+        return []
+    out = [dict(b) for b in bars]
+    for i in range(1, len(out)):
+        prev_c = out[i - 1].get("c")
+        cur_pc = out[i].get("pc")
+        if not prev_c or not cur_pc or prev_c <= 0 or cur_pc <= 0:
+            continue
+        ratio = cur_pc / prev_c
+        if abs(ratio - 1.0) > 0.08:
+            for j in range(i):
+                for k in ("o", "h", "l", "c", "pc"):
+                    if out[j].get(k) is not None:
+                        out[j][k] = out[j][k] * ratio
+                if out[j].get("v") is not None and ratio > 0:
+                    out[j]["v"] = out[j]["v"] / ratio
+    return out
+
+
+def clean_oi_change(today_rec, prev_rec=None, dte_rollover=4):
+    """Compute rollover-clean futures OI change from per-expiry bhavcopy record."""
+    if not today_rec:
+        return {"doi": None, "near_doi": None, "rollover": False, "excluded": "missing"}
+    if prev_rec and prev_rec.get("lot") and today_rec.get("lot") and prev_rec["lot"] != today_rec["lot"]:
+        return {"doi": None, "near_doi": None, "rollover": False, "excluded": "lot_size_change"}
+
+    total_oi = today_rec.get("total_oi") or 0
+    total_chg = today_rec.get("total_chg") or 0
+    near_oi = today_rec.get("near_oi") or 0
+    near_chg = today_rec.get("near_chg") or 0
+    prev_total = total_oi - total_chg
+    prev_near = near_oi - near_chg
+    total_doi = (total_chg / prev_total) if prev_total > 0 else None
+    near_doi = (near_chg / prev_near) if prev_near > 0 else None
+
+    if total_doi is not None and abs(total_doi) > 0.75:
+        return {"doi": None, "raw_doi": total_doi, "near_doi": near_doi, "rollover": False, "excluded": "extreme_jump"}
+
+    dte = today_rec.get("dte")
+    exps = today_rec.get("expiries") or []
+    is_roll_window = dte is not None and dte <= dte_rollover
+    is_active_roll = (
+        len(exps) >= 2
+        and exps[0].get("chg", 0) < 0
+        and exps[1].get("chg", 0) > 0
+        and exps[1]["chg"] >= 0.30 * abs(exps[0]["chg"])
+    )
+    if is_roll_window or is_active_roll:
+        return {"doi": None, "raw_doi": total_doi, "near_doi": near_doi, "rollover": True, "excluded": "rollover_window"}
+
+    return {"doi": total_doi, "raw_doi": total_doi, "near_doi": near_doi, "rollover": False, "excluded": None}
+
+
 # ---------------------------------------------------------------- price helpers
 def idx_on_or_after(bars, date_iso):
     for i, b in enumerate(bars):
@@ -170,13 +261,32 @@ def reaction_index(bars, when: dt.datetime):
 
 
 def chain_ret(bars, i0, n):
-    """Return over n bars starting at bar i0 (uses NSE prev-close, so corporate actions are adjusted)."""
-    if i0 is None or i0 + n > len(bars):
+    """Return over n bars starting at bar i0 (uses prev-close, so corporate actions are adjusted)."""
+    if i0 is None or i0 < 0 or i0 + n > len(bars):
         return None
     r = 1.0
     for b in bars[i0:i0 + n]:
+        if not b.get("pc"):
+            return None
         r *= b["c"] / b["pc"]
     return r - 1
+
+
+def excess_ret(bars_before, bench_before, n):
+    """Stock n-day chained return minus benchmark n-day chained return aligned by date."""
+    if not bars_before or not bench_before or len(bars_before) < n:
+        return None
+    b_map = {b["d"]: b for b in bench_before}
+    sub = bars_before[-n:]
+    sr = 1.0
+    br = 1.0
+    for sb in sub:
+        bb = b_map.get(sb["d"])
+        if not bb or not sb.get("pc") or not bb.get("pc"):
+            return None
+        sr *= sb["c"] / sb["pc"]
+        br *= bb["c"] / bb["pc"]
+    return (sr - 1) - (br - 1)
 
 
 def sma(vals, n):
@@ -192,40 +302,184 @@ def atr(bars, n=14):
     return sum(trs) / n
 
 
-def tech(bars_before):
-    """Momentum/room facts from bars strictly before the event."""
-    if len(bars_before) < 22:
+def clv(bar):
+    """Close Location Value in [0, 1]; 1 = closed at high, 0 = closed at low."""
+    h, l, c = bar.get("h"), bar.get("l"), bar.get("c")
+    if h is None or l is None or c is None or h <= l:
+        return 0.5
+    return max(0.0, min(1.0, (c - l) / (h - l)))
+
+
+def gap_stats(bars, lookback=60):
+    """Historical overnight gap stats: avg abs gap, up-gap fade rate, down-gap fade rate."""
+    sub = bars[-lookback:] if len(bars) >= 10 else bars
+    up_fades, dn_fades, abs_gaps = [], [], []
+    for b in sub:
+        o, pc, c = b.get("o"), b.get("pc"), b.get("c")
+        if not (o and pc and c and pc > 0 and o > 0):
+            continue
+        g = o / pc - 1
+        abs_gaps.append(abs(g))
+        if g >= 0.01:
+            up_fades.append(c < o)
+        elif g <= -0.01:
+            dn_fades.append(c > o)
+    return {
+        "gap_avg_abs": (sum(abs_gaps) / len(abs_gaps)) if abs_gaps else None,
+        "gap_up_fade": (sum(up_fades) / len(up_fades)) if len(up_fades) >= 3 else None,
+        "gap_dn_fade": (sum(dn_fades) / len(dn_fades)) if len(dn_fades) >= 3 else None,
+    }
+
+
+def tech(bars_before, bench_before=None, deliv_hist=None):
+    """Technical, relative-strength, and volume/delivery features strictly before the event."""
+    bars = adjust_splits(bars_before)
+    if len(bars) < 22:
         return None
-    closes = [b["c"] for b in bars_before]
+    closes = [b["c"] for b in bars]
     c = closes[-1]
-    r21 = 1.0
-    for b in bars_before[-21:]:
-        r21 *= b["c"] / b["pc"]
-    r21 -= 1
-    vols = [b["v"] or 0 for b in bars_before]
+    r1 = chain_ret(bars, len(bars) - 1, 1)
+    r5 = chain_ret(bars, len(bars) - 5, 5)
+    r21 = chain_ret(bars, len(bars) - 21, 21)
+    vols = [b.get("v") or 0 for b in bars]
     v5 = sum(vols[-5:]) / 5
-    v30 = sum(vols[-35:-5]) / max(1, len(vols[-35:-5]))
-    return {"close": c, "sma20": sma(closes, 20), "sma50": sma(closes, 50), "r21": r21,
-            "vol_ratio": (v5 / v30) if v30 else None, "atr": atr(bars_before)}
+    v20_prev = sum(vols[-21:-1]) / 20 if len(vols) >= 21 else None
+    v25_base = sum(vols[-26:-5]) / max(1, len(vols[-26:-5]))
+    s20 = sma(closes, 20)
+    s50 = sma(closes, 50)
+    a14 = atr(bars, 14)
+    highs_52w = [b["h"] for b in bars[-252:] if b.get("h")]
+    hi_52w = max(highs_52w) if highs_52w else None
+    gs = gap_stats(bars)
+
+    deliv_pct, deliv_ratio = None, None
+    if deliv_hist:
+        dvals = [x for x in deliv_hist if x is not None]
+        if dvals:
+            deliv_pct = dvals[-1]
+            base_d = dvals[-21:-1] if len(dvals) >= 6 else dvals[:-1]
+            if base_d:
+                avg_d = sum(base_d) / len(base_d)
+                if avg_d > 0:
+                    deliv_ratio = deliv_pct / avg_d
+
+    return {
+        "close": c,
+        "sma20": s20,
+        "sma50": s50,
+        "r1": r1,
+        "r5": r5,
+        "r21": r21,
+        "excess_1d": excess_ret(bars, bench_before, 1) if bench_before else None,
+        "excess_5d": excess_ret(bars, bench_before, 5) if bench_before else None,
+        "excess_21d": excess_ret(bars, bench_before, 21) if bench_before else None,
+        "vol_ratio": (v5 / v25_base) if v25_base else None,
+        "vol_1d": (vols[-1] / v20_prev) if v20_prev else None,
+        "atr": a14,
+        "atr_pct": (a14 / c) if (a14 and c) else None,
+        "dist_sma20": (c / s20 - 1) if s20 else None,
+        "dist_sma50": (c / s50 - 1) if s50 else None,
+        "dist_52w_high": (c / hi_52w - 1) if hi_52w else None,
+        "clv": clv(bars[-1]),
+        "deliv_pct": deliv_pct,
+        "deliv_ratio": deliv_ratio,
+        **gs,
+    }
 
 
 # ---------------------------------------------------------------- scoring
-def quarter_facts(qs):
-    """qs: quarters newest first, each with rev_cr/pat_cr. L = qs[0]."""
-    L = qs[0] if qs else None
-    if not L:
+def _find_yoy_quarter(L, rest):
+    """Find the same-quarter-last-year filing by matching `qe` date (~365d earlier, ±12d)."""
+    try:
+        qe0 = dt.date.fromisoformat(L["qe"])
+    except Exception:
         return None
-    f = {"qe": L["qe"], "rev": L.get("rev_cr"), "pat": L.get("pat_cr")}
-    f["rev_qoq"] = growth(L.get("rev_cr"), qs[1].get("rev_cr")) if len(qs) > 1 else None
-    f["pat_qoq"] = growth(L.get("pat_cr"), qs[1].get("pat_cr")) if len(qs) > 1 else None
-    yoy = qs[4] if len(qs) > 4 else None
+    best, best_diff = None, 999
+    for q in rest:
+        try:
+            qei = dt.date.fromisoformat(q["qe"])
+        except Exception:
+            continue
+        diff = abs((qe0 - qei).days - 365)
+        if diff <= 12 and diff < best_diff:
+            best, best_diff = q, diff
+    return best
+
+
+def _find_qoq_quarter(L, rest):
+    """Find the immediately preceding quarter by matching `qe` date (70-120d earlier)."""
+    try:
+        qe0 = dt.date.fromisoformat(L["qe"])
+    except Exception:
+        return None
+    for q in rest:
+        try:
+            qei = dt.date.fromisoformat(q["qe"])
+        except Exception:
+            continue
+        diff = (qe0 - qei).days
+        if 70 <= diff <= 120:
+            return q
+    return None
+
+
+def _margin_of(q):
+    if not q:
+        return None
+    rev = q.get("rev_cr")
+    if not rev or rev <= 0:
+        return None
+    num = q.get("pbt_ex_cr") if q.get("pbt_ex_cr") is not None else q.get("pat_cr")
+    return (num / rev) if num is not None else None
+
+
+def quarter_facts(qs):
+    """qs: quarters (any order, sorted newest-first by qe). Computes YoY/QoQ by actual `qe` dates."""
+    if not qs:
+        return None
+    qs = sorted(qs, key=lambda q: q.get("qe", ""), reverse=True)
+    L = qs[0]
+    rest = qs[1:]
+    qoq = _find_qoq_quarter(L, rest)
+    yoy = _find_yoy_quarter(L, rest)
+
+    f = {
+        "qe": L["qe"],
+        "rev": L.get("rev_cr"),
+        "pat": L.get("pat_cr"),
+        "eps": L.get("eps"),
+        "exceptional_cr": L.get("exceptional_cr"),
+    }
+    f["rev_qoq"] = growth(L.get("rev_cr"), qoq.get("rev_cr")) if qoq else None
+    f["pat_qoq"] = growth(L.get("pat_cr"), qoq.get("pat_cr")) if qoq else None
     f["rev_yoy"] = growth(L.get("rev_cr"), yoy.get("rev_cr")) if yoy else None
     f["pat_yoy"] = growth(L.get("pat_cr"), yoy.get("pat_cr")) if yoy else None
+    f["eps_yoy"] = growth(L.get("eps"), yoy.get("eps")) if yoy else None
     f["pat_prev_year"] = yoy.get("pat_cr") if yoy else None
+
+    m_cur = _margin_of(L)
+    m_yoy = _margin_of(yoy)
+    m_qoq = _margin_of(qoq)
+    f["margin"] = m_cur
+    f["margin_yoy_bps"] = ((m_cur - m_yoy) * 10000) if (m_cur is not None and m_yoy is not None) else None
+    f["margin_qoq_bps"] = ((m_cur - m_qoq) * 10000) if (m_cur is not None and m_qoq is not None) else None
+
+    exc = L.get("exceptional_cr")
+    base_pbt = abs(L.get("pbt_cr") or L.get("pat_cr") or 0)
+    f["exceptional_flag"] = bool(exc is not None and abs(exc) > 0.10 * max(base_pbt, 1.0))
+
+    prev_yoy = None
+    if qoq:
+        qoq_yoy = _find_yoy_quarter(qoq, rest)
+        if qoq_yoy:
+            prev_yoy = growth(qoq.get("pat_cr"), qoq_yoy.get("pat_cr"))
+    f["pat_accel"] = (f["pat_yoy"] - prev_yoy) if (f["pat_yoy"] is not None and prev_yoy is not None) else None
+
     f["strong_qtr"] = bool(
         (f["pat_yoy"] or -1) > 0.10
         and (f["rev_yoy"] or -1) > 0.05
         and (f["pat_qoq"] or -1) > 0
+        and not f["exceptional_flag"]
     )
     ups = 0
     trans = 0
@@ -241,23 +495,25 @@ def quarter_facts(qs):
     if L.get("paidup") and L.get("fv"):
         shares = L["paidup"] / L["fv"]
     f["shares"] = shares
+    ann_rev = sum(q["rev_cr"] for q in qs[:4] if q.get("rev_cr") is not None)
+    f["annual_rev_cr"] = ann_rev if len([q for q in qs[:4] if q.get("rev_cr") is not None]) >= 3 else (
+        L["rev_cr"] * 4 if L.get("rev_cr") else None
+    )
     return f
 
 
 def score(f, t, events90, sector_rel):
-    """Return dict of component points. Max raw = 85 (analyst estimates unavailable -> rescaled)."""
+    """Historical expectations/fundamental context score (WATCH ranking only, never BUY)."""
     pts = {}
-    # growth 25
     g = 0
     py, ry = f.get("pat_yoy"), f.get("rev_yoy")
     if f.get("pat") is not None and f.get("pat_prev_year") is not None and f["pat_prev_year"] <= 0 < f["pat"]:
-        g += 12  # turned profitable
+        g += 12
     elif py is not None:
         g += 15 if py >= .30 else 11 if py >= .15 else 7 if py >= .05 else 4 if py >= 0 else 0
     if ry is not None:
         g += 10 if ry >= .20 else 7 if ry >= .10 else 4 if ry >= .05 else 2 if ry >= 0 else 0
     pts["growth"] = g
-    # positives 15 (exchange announcements, last 90 days)
     p = 0
     for e in events90:
         if e["sent"] == "pos":
@@ -265,26 +521,23 @@ def score(f, t, events90, sector_rel):
         elif e["sent"] == "neg":
             p -= 8 if e["strength"] >= 3 else 4
     pts["positives"] = max(0, min(15, p))
-    # sector 10 (industry peers' 1-month price trend vs F&O median)
     if sector_rel is None:
         pts["sector"] = 5
     else:
         pts["sector"] = 10 if sector_rel > .03 else 7 if sector_rel > 0 else 4 if sector_rel > -.03 else 1
-    # history 15
     h = 0
     if f.get("rev_trans"):
         h += round(9 * f["rev_up_count"] / f["rev_trans"])
     h += 3 if f.get("all_profitable") else 0
     h += 3 if (py is not None and py > 0) else 0
     pts["history"] = h
-    # momentum 10 / room 10
     if t:
         m = 0
         m += 3 if t["sma20"] and t["close"] > t["sma20"] else 0
         m += 4 if t["sma50"] and t["close"] > t["sma50"] else 0
-        m += 3 if t["r21"] > 0 else 0
+        m += 3 if (t.get("r21") or 0) > 0 else 0
         pts["momentum"] = m
-        r = t["r21"]
+        r = t.get("r21") or 0
         pts["room"] = 10 if r <= .05 else 7 if r <= .10 else 4 if r <= .20 else 1
     else:
         pts["momentum"] = pts["room"] = 0
@@ -295,7 +548,7 @@ def score(f, t, events90, sector_rel):
 
 
 def bucket(f, pts, events180):
-    """A / B / D / None plus exclusion reason."""
+    """A / B / D / None plus exclusion reason (used for Pre-Results WATCH list only)."""
     gov = [e for e in events180 if e.get("governance")]
     if gov:
         return None, "governance flag: " + gov[0]["kw"]
@@ -313,25 +566,47 @@ def bucket(f, pts, events180):
 
 
 def signal_from(bucket_, pts, f):
-    if bucket_ == "A":
-        return "STRONG BUY"
-    if bucket_ == "B":
-        return "BUY"
-    if bucket_ == "D":
-        return "BUY (RISKY)"
+    """Pre-results MUST NOT emit BUY by itself; demoted strictly to WATCH."""
+    if bucket_ in ("A", "B", "D"):
+        return "WATCH"
     return None
 
 
-def levels(sig, t):
-    """Entry = last close (CMP). Targets / stops from 14-day ATR."""
-    if not t or not t.get("atr"):
+def trade_levels(direction, entry, atr_val, engine="", horizon=3):
+    """ATR- and gap-risk-aware entry zone, stop, and target (>=2:1 reward:risk for catalyst/breakouts)."""
+    if not entry or not atr_val or atr_val <= 0:
         return None
-    c, a = t["close"], t["atr"]
-    k = 2.0 if sig.startswith("STRONG") else 1.5
     rnd = lambda x: round(round(x / 0.05) * 0.05, 2)
-    if "BUY" in sig or sig == "WATCH UP":
-        return {"cmp": rnd(c), "entry": rnd(c), "target": rnd(c + k * a), "stop": rnd(c - 1.5 * a)}
-    return {"cmp": rnd(c), "entry": rnd(c), "target": rnd(c - k * a), "stop": rnd(c + 1.5 * a)}
+    is_catalyst = "catalyst" in engine or "results" in engine or "news" in engine
+    stop_mult = 1.8 if is_catalyst else 1.5
+    tgt_mult = 3.2 if is_catalyst else (2.5 if horizon >= 3 else 2.2)
+    zone_half = 0.25 * atr_val
+    is_long = direction.upper() in ("LONG", "BUY", "STRONG BUY", "WATCH UP", "WATCH")
+    if is_long:
+        return {
+            "cmp": rnd(entry),
+            "entry": rnd(entry),
+            "entry_zone": [rnd(entry - zone_half), rnd(entry + zone_half)],
+            "stop": rnd(entry - stop_mult * atr_val),
+            "target": rnd(entry + tgt_mult * atr_val),
+            "rr": round(tgt_mult / stop_mult, 2),
+        }
+    return {
+        "cmp": rnd(entry),
+        "entry": rnd(entry),
+        "entry_zone": [rnd(entry - zone_half), rnd(entry + zone_half)],
+        "stop": rnd(entry + stop_mult * atr_val),
+        "target": rnd(entry - tgt_mult * atr_val),
+        "rr": round(tgt_mult / stop_mult, 2),
+    }
+
+
+def levels(sig, t, engine="", horizon=3):
+    """Backward-compatible wrapper around `trade_levels`."""
+    if not t or not t.get("atr") or not t.get("close"):
+        return None
+    direction = "LONG" if ("BUY" in sig or sig in ("LONG", "WATCH UP", "WATCH")) else "SHORT"
+    return trade_levels(direction, t["close"], t["atr"], engine=engine, horizon=horizon)
 
 
 def bullets(f, pts, t, events90, name_date=None):
@@ -342,18 +617,23 @@ def bullets(f, pts, t, events90, name_date=None):
         b.append(f"Last quarter ({qlabel}) profit {pct(py)} YoY, revenue {pct(ry)} YoY (exchange filing)")
     elif f.get("loss"):
         b.append(f"Last quarter ({qlabel}) was loss-making (exchange filing)")
-    b.append(f"Revenue Rs.{inr(f.get('rev'))} cr, profit Rs.{inr(f.get('pat'))} cr in {qlabel}"
-             + (f"; revenue {pct(f['rev_qoq'])} QoQ" if f.get("rev_qoq") is not None else ""))
+    b.append(
+        f"Revenue Rs.{inr(f.get('rev'))} cr, profit Rs.{inr(f.get('pat'))} cr in {qlabel}"
+        + (f"; revenue {pct(f['rev_qoq'])} QoQ" if f.get("rev_qoq") is not None else "")
+    )
     pos = [e for e in events90 if e["sent"] == "pos"]
     neg = [e for e in events90 if e["sent"] == "neg"]
-    if t and t["r21"] > .15:
+    if t and (t.get("r21") or 0) > .15:
         b.append(f"Risk: stock {pct(t['r21'])} in the last month, part of the good news may be priced in")
     elif neg:
         b.append(f"Risk: {neg[0]['line']}")
     elif pos:
         b.append(f"Catalyst: {pos[0]['line']}")
     elif t:
-        b.append(f"Stock {pct(t['r21'])} in the last month, {'above' if t['sma50'] and t['close'] > t['sma50'] else 'below'} its 50-day average")
+        b.append(
+            f"Stock {pct(t.get('r21'))} in the last month, "
+            f"{'above' if t.get('sma50') and t['close'] > t['sma50'] else 'below'} its 50-day average"
+        )
     return b[:3]
 
 

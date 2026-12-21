@@ -37,9 +37,11 @@ class SignalAndGuardTests(unittest.TestCase):
         self.assertAlmostEqual(qf["pat_qoq"], 0.25)
         self.assertTrue(qf["strong_qtr"])
 
-    def test_signal_from_does_not_emit_pre_results_sell(self):
+    def test_signal_from_demotes_pre_results_to_watch_only(self):
         self.assertIsNone(A.signal_from(None, {"total": 20, "momentum": 0}, {}))
-        self.assertEqual(A.signal_from("A", {"total": 80, "momentum": 10}, {}), "STRONG BUY")
+        self.assertEqual(A.signal_from("A", {"total": 80, "momentum": 10}, {}), "WATCH")
+        self.assertEqual(A.signal_from("B", {"total": 68, "momentum": 10}, {}), "WATCH")
+        self.assertEqual(A.signal_from("D", {"total": 50, "momentum": 8}, {}), "WATCH")
 
     def test_judge_dossiers_validates_numbers_and_caches(self):
         items = [{"id": "DELHIVERY", "text": "Delhivery 10d +6.5%, PAT +27% QoQ, claimant Rs. 51.88 cr."}]
@@ -158,11 +160,14 @@ class SignalAndGuardTests(unittest.TestCase):
             sigs = j.live_news_signals(set())
         self.assertEqual(sigs, [])
         self.assertTrue(any("skipped BUY chase" in msg for msg in j.filtered_events))
-        # Verify ATR target multipliers are 2.0x (STRONG) and 1.5x (standard)
-        lv_std = A.levels("BUY", {"close": 100.0, "atr": 4.0})
-        lv_str = A.levels("STRONG BUY", {"close": 100.0, "atr": 4.0})
-        self.assertEqual(lv_std["target"], 106.0)
-        self.assertEqual(lv_str["target"], 108.0)
+        # Verify gap-risk-aware ATR levels (>= 2:1 R:R for catalysts)
+        lv_std = A.levels("BUY", {"close": 100.0, "atr": 4.0}, engine="pullback_breakout", horizon=3)
+        lv_cat = A.levels("BUY", {"close": 100.0, "atr": 4.0}, engine="overnight_catalyst", horizon=3)
+        self.assertGreaterEqual(lv_std["rr"], 1.5)
+        self.assertEqual(lv_std["stop"], 94.0)
+        self.assertEqual(lv_std["target"], 110.0)
+        self.assertEqual(lv_cat["stop"], 92.8)
+        self.assertEqual(lv_cat["target"], 112.8)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,11 @@ try:
 except ImportError:
     from radar.upstox import Upstox
 
+try:
+    from analysis import adjust_splits
+except ImportError:
+    from radar.analysis import adjust_splits
+
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
 BASE = "https://www.nseindia.com"
@@ -136,6 +141,16 @@ class NSE:
         if ttl is not FOREVER and time.time() - obj["t"] > ttl:
             return None
         return obj["v"]
+
+    def _cache_age(self, key):
+        p = self._cache_path(key)
+        if not p.exists():
+            return None
+        try:
+            obj = json.loads(p.read_text())
+            return max(0.0, time.time() - obj["t"])
+        except Exception:
+            return None
 
     def _cache_put(self, key, value):
         p = self._cache_path(key)
@@ -289,15 +304,23 @@ class NSE:
             pass
         return rows
 
-    def announcements(self, frm: dt.date, to: dt.date, symbol=None, ttl=1800):
+    def announcements(self, frm: dt.date, to: dt.date, symbol=None, ttl=1800, allow_stale=True):
         url = (BASE + "/api/corporate-announcements?index=equities"
                f"&from_date={frm:%d-%m-%Y}&to_date={to:%d-%m-%Y}")
         if symbol:
             url += "&symbol=" + requests.utils.quote(symbol)
         old = to < dt.date.today() - dt.timedelta(days=2)
-        data = self.get_json(url, FOREVER if old else ttl)
+        data = self.get_json(url, FOREVER if old else ttl, allow_stale=allow_stale)
         keep = ("an_dt", "desc", "attchmntText", "symbol", "sm_name", "smIndustry", "attchmntFile")
         return [{k: x.get(k) for k in keep} for x in (data or [])]
+
+    def announcements_all(self, frm: dt.date, to: dt.date, ttl=180, allow_stale=False):
+        """Poll all-symbols NSE corporate announcements feed and return (rows, age_sec, source)."""
+        url = (BASE + "/api/corporate-announcements?index=equities"
+               f"&from_date={frm:%d-%m-%Y}&to_date={to:%d-%m-%Y}")
+        rows = self.announcements(frm, to, symbol=None, ttl=ttl, allow_stale=allow_stale)
+        age = self._cache_age(url)
+        return rows, (age if age is not None else 0.0), "nse_all_feed"
 
     # ---------- results ----------
     def filings(self, symbol, ttl=6 * 3600):
@@ -315,19 +338,17 @@ class NSE:
             item = {"qe": qe.date().isoformat(), "when": when.isoformat(), "xbrl": x["xbrl"],
                     "consolidated": cons, "name": x.get("cmName") or x.get("smName")}
             cur = by_q.get(item["qe"])
-            # prefer consolidated; keep the earliest broadcast time for the quarter as the event time
+            # Prefer consolidated, and keep the exact broadcast time of the filing whose numbers are used.
             if cur is None:
                 by_q[item["qe"]] = item
-            else:
-                first = min(cur["when"], item["when"])
-                if item["consolidated"] and not cur["consolidated"]:
-                    cur = item
-                cur["when"] = first
-                by_q[item["qe"]] = cur
+            elif item["consolidated"] and not cur["consolidated"]:
+                by_q[item["qe"]] = item
+            elif item["consolidated"] == cur["consolidated"] and item["when"] < cur["when"]:
+                by_q[item["qe"]] = item
         return sorted(by_q.values(), key=lambda r: r["qe"], reverse=True)
 
     def xbrl_numbers(self, url):
-        key = "xbrlnum:" + url
+        key = "xbrlnum_v2:" + url
         v = self._cache_get(key, FOREVER)
         if v is not None:
             return v
@@ -355,9 +376,17 @@ class NSE:
         pat = g("ProfitLossForPeriod")
         if pat is None:
             pat = g("ProfitLossForThePeriod") or g("NetProfitLossForThePeriod")
+        pbt_ex = g("ProfitBeforeExceptionalItemsAndTax")
+        exc = g("ExceptionalItemsBeforeTax")
+        pbt = g("ProfitBeforeTax")
+        other_inc = g("OtherIncome")
         v = {
             "rev_cr": rev / 1e7 if rev is not None else None,
             "pat_cr": pat / 1e7 if pat is not None else None,
+            "pbt_ex_cr": pbt_ex / 1e7 if pbt_ex is not None else None,
+            "exceptional_cr": exc / 1e7 if exc is not None else None,
+            "pbt_cr": pbt / 1e7 if pbt is not None else None,
+            "other_income_cr": other_inc / 1e7 if other_inc is not None else None,
             "eps": g("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations")
                    or g("BasicEarningsLossPerShareFromContinuingOperations"),
             "paidup": g("PaidUpValueOfEquityShareCapital") or gi("PaidUpValueOfEquityShareCapital"),
@@ -410,7 +439,47 @@ class NSE:
                              "pc": r.get("CH_PREVIOUS_CLS_PRICE"), "v": r.get("CH_TOT_TRADED_QTY")}
             y, m = ny, nm
         out = [bars[k] for k in sorted(bars) if start <= k <= end]
-        return [b for b in out if b["c"] and b["pc"]]
+        out = [b for b in out if b["c"] and b["pc"]]
+        for b in out:
+            b["source"] = "nse"
+        return adjust_splits(out)
+
+    def nifty_history(self, start: dt.date, end: dt.date = None):
+        """Daily Nifty 50 bars oldest-first (Upstox primary, NSE index fallback)."""
+        end = end or dt.date.today()
+        if self.upstox:
+            try:
+                bars = self.upstox.nifty_history(start, end)
+                if bars:
+                    return bars
+            except Exception:
+                pass
+        return []
+
+    def live_nifty(self, ttl=60):
+        """Live Nifty 50 quote (Upstox primary, NSE allIndices fallback)."""
+        if self.upstox:
+            try:
+                q = self.upstox.live_nifty(ttl=ttl)
+                if q:
+                    return q
+            except Exception:
+                pass
+        try:
+            j = self.get_json(BASE + "/api/allIndices", ttl, allow_stale=False)
+            for row in (j or {}).get("data", []):
+                if row.get("index") == "NIFTY 50":
+                    last = row.get("last")
+                    prev = row.get("previousClose")
+                    return {
+                        "last": last, "prev": prev,
+                        "chg": (last / prev - 1) if (last and prev) else None,
+                        "open": row.get("open"), "high": row.get("high"), "low": row.get("low"),
+                        "time": j.get("timestamp"), "fetched_at": time.time(), "source": "nse",
+                    }
+        except Exception:
+            pass
+        return None
 
 
 def _ensure_universe(self):
@@ -444,19 +513,21 @@ def _live_quote(self, symbol, ttl=60):
     return {"last": last, "prev": prev, "chg": (last / prev - 1) if last and prev else None,
             "open": md.get("open") or None,
             "high": md.get("dayHigh"), "low": md.get("dayLow"), "vol": ti.get("totalTradedVolume"),
+            "vwap": ti.get("vwap") or md.get("vwap"),
             "mcap_cr": (ti.get("totalMarketCap") or 0) / 1e7 or None, "shares": ti.get("issuedSize"),
-            "industry": si.get("basicIndustry"), "time": e.get("lastUpdateTime")}
+            "industry": si.get("basicIndustry"), "time": e.get("lastUpdateTime"),
+            "fetched_at": time.time(), "source": "nse"}
 
 
 NSE.live_quote = _live_quote
 
 
-def _fo_oi(self, d_iso):
-    """Per-symbol stock-futures open interest and its change (all expiries summed) for one session.
-    Source: NSE F&O bhavcopy. Returns {sym: [oi, change_in_oi]} or None if the file is not published yet."""
+def _fo_bhav(self, d_iso):
+    """Per-symbol per-expiry stock-futures records for one session from NSE F&O bhavcopy.
+    Also gives the exact point-in-time F&O stock universe on `d_iso`."""
     import zipfile
     from collections import defaultdict
-    key = f"fo_oi:{d_iso}"
+    key = f"fo_bhav_v2:{d_iso}"
     v = self._cache_get(key, FOREVER)
     if v is not None:
         return v
@@ -467,15 +538,98 @@ def _fo_oi(self, d_iso):
     except RuntimeError:
         return None
     z = zipfile.ZipFile(io.BytesIO(b))
-    oi, ch = defaultdict(float), defaultdict(float)
+    by_sym = defaultdict(list)
+    d_obj = dt.date.fromisoformat(d_iso)
     for r in csv.DictReader(io.StringIO(z.read(z.namelist()[0]).decode())):
-        if r["FinInstrmTp"] != "STF":
+        if r.get("FinInstrmTp") != "STF":
             continue
-        oi[r["TckrSymb"]] += float(r["OpnIntrst"] or 0)
-        ch[r["TckrSymb"]] += float(r["ChngInOpnIntrst"] or 0)
-    v = {s: [oi[s], ch[s]] for s in oi}
+        sym = r.get("TckrSymb")
+        if not sym:
+            continue
+        exp = (r.get("XpryDt") or "").strip()
+        by_sym[sym].append({
+            "expiry": exp,
+            "oi": float(r.get("OpnIntrst") or 0),
+            "chg": float(r.get("ChngInOpnIntrst") or 0),
+            "lot": int(float(r.get("NewBrdLotQty") or 0)),
+            "val": float(r.get("TtlTrfVal") or 0),
+            "und": float(r.get("UndrlygPric") or 0),
+            "close": float(r.get("ClsPric") or 0),
+        })
+    out = {}
+    for sym, exps in by_sym.items():
+        exps.sort(key=lambda e: e["expiry"] or "9999")
+        near = exps[0]
+        dte = None
+        if near["expiry"]:
+            try:
+                dte = (dt.date.fromisoformat(near["expiry"]) - d_obj).days
+            except ValueError:
+                dte = None
+        out[sym] = {
+            "expiries": exps,
+            "total_oi": sum(e["oi"] for e in exps),
+            "total_chg": sum(e["chg"] for e in exps),
+            "near_oi": near["oi"],
+            "near_chg": near["chg"],
+            "near_expiry": near["expiry"],
+            "dte": dte,
+            "lot": near["lot"],
+            "und": near["und"],
+            "trf_val": sum(e["val"] for e in exps),
+        }
+    self._cache_put(key, out)
+    return out
+
+
+def _fo_oi(self, d_iso):
+    """Per-symbol stock-futures [total_oi, change_in_oi] for one session."""
+    key = f"fo_oi:{d_iso}"
+    v = self._cache_get(key, FOREVER)
+    if v is not None:
+        return v
+    bhav = _fo_bhav(self, d_iso)
+    if bhav is None:
+        return None
+    v = {s: [rec["total_oi"], rec["total_chg"]] for s, rec in bhav.items()}
     self._cache_put(key, v)
     return v
+
+
+def _eq_bhav(self, d_iso):
+    """Equity full bhavcopy (delivery %, VWAP, turnover) from NSE archives."""
+    key = f"eq_bhav_v1:{d_iso}"
+    v = self._cache_get(key, FOREVER)
+    if v is not None:
+        return v
+    d_dmy = dt.date.fromisoformat(d_iso).strftime("%d%m%Y")
+    url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d_dmy}.csv"
+    try:
+        b = self._fetch(url, as_json=False, timeout=60)
+    except RuntimeError:
+        return None
+    out = {}
+    for raw_r in csv.DictReader(io.StringIO(b.decode("utf-8", "replace"))):
+        r = {k.strip(): (val or "").strip() for k, val in raw_r.items() if k}
+        if r.get("SERIES") != "EQ":
+            continue
+        sym = r.get("SYMBOL")
+        if not sym:
+            continue
+        def _f(k):
+            try:
+                return float(r[k])
+            except (KeyError, ValueError):
+                return None
+        out[sym] = {
+            "deliv_qty": _f("DELIV_QTY"),
+            "deliv_pct": _f("DELIV_PER"),
+            "turnover_cr": (_f("TURNOVER_LACS") or 0) / 100.0 if _f("TURNOVER_LACS") is not None else None,
+            "vwap": _f("AVG_PRICE"),
+            "qty": _f("TTL_TRD_QNTY"),
+        }
+    self._cache_put(key, out)
+    return out
 
 
 def _fo_movers(self, ttl=120):
@@ -504,7 +658,9 @@ def _fo_movers(self, ttl=120):
     return out
 
 
+NSE.fo_bhav = _fo_bhav
 NSE.fo_oi = _fo_oi
+NSE.eq_bhav = _eq_bhav
 NSE.fo_movers = _fo_movers
 
 
@@ -524,7 +680,8 @@ def _live_oi_spurts(self, ttl=120):
         _ensure_universe(self)
         try:
             live_fut = self.upstox.bulk_futures_oi(ttl=ttl)
-            _, prev_oi_map = _latest_eod_oi(self)
+            eod_d, prev_oi_map = _latest_eod_oi(self)
+            prev_bhav = _fo_bhav(self, eod_d) if eod_d else None
             quotes = self.upstox.bulk_quotes(ttl=ttl)
             if live_fut and prev_oi_map:
                 by_sym = {}
@@ -533,17 +690,24 @@ def _live_oi_spurts(self, ttl=120):
                     prev_vals = prev_oi_map.get(sym)
                     if not prev_vals or prev_vals[0] <= 0:
                         continue
+                    pb = (prev_bhav or {}).get(sym) or {}
+                    if pb.get("lot") and fv.get("lot") and pb["lot"] != fv["lot"]:
+                        continue  # lot size changed
                     prev_oi = prev_vals[0]
                     oi = fv["oi"]
                     chg = oi - prev_oi
                     doi = chg / prev_oi
                     if abs(doi) > 0.75:
                         continue  # skip corporate-action lot doubling artifacts
+                    dte = pb.get("dte")
+                    rollover = bool(dte is not None and dte <= 5)  # prev session dte <=5 means today <=4
                     by_sym[sym] = {
-                        "oi": oi, "chg": chg, "doi": doi,
+                        "oi": oi, "chg": chg, "doi": None if rollover else doi,
+                        "raw_doi": doi, "rollover": rollover,
                         "ltp": (quotes.get(sym) or {}).get("last"), "time": fv.get("time") or ts,
+                        "source": "upstox",
                     }
-                return {"time": ts, "date": ts[:11], "data": by_sym}
+                return {"time": ts, "date": ts[:11], "oi_date": eod_d, "source": "upstox", "data": by_sym}
         except Exception:
             pass
     j = self.get_json("https://www.nseindia.com/api/live-analysis-oi-spurts-underlyings", ttl, allow_stale=False)
@@ -558,8 +722,8 @@ def _live_oi_spurts(self, ttl=120):
         chg = r.get("changeInOI") or 0
         doi = (chg / prev) if prev > 0 else ((r.get("avgInOI") or 0) / 100.0)
         by_sym[sym] = {"oi": r.get("latestOI") or 0, "chg": chg, "doi": doi,
-                       "ltp": r.get("underlyingValue"), "time": j.get("timestamp")}
-    return {"time": j.get("timestamp"), "date": j.get("currTradingDate"), "data": by_sym}
+                       "ltp": r.get("underlyingValue"), "time": j.get("timestamp"), "source": "nse"}
+    return {"time": j.get("timestamp"), "date": j.get("currTradingDate"), "source": "nse", "data": by_sym}
 
 
 def _live_futures_oi(self, symbol, ttl=120):

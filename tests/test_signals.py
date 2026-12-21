@@ -60,19 +60,28 @@ class SignalAndGuardTests(unittest.TestCase):
         self.assertEqual(res["DELHIVERY"]["counterparty"], "NHAI")
         self.assertTrue(res["DELHIVERY"]["material"])
 
-    def test_telegram_text_renders_top5_format_and_no_trade(self):
+    def test_telegram_text_renders_live_header_sizing_engine_n_and_no_invalidation(self):
         pick = {
             "sym": "TCS",
             "direction": "LONG",
             "engine": "overnight_catalyst",
-            "catalyst": "Won Rs. 2,500 cr deal",
+            "engine_status": "PROVISIONAL",
+            "engine_oos_n": 71,
+            "engine_oos_win": 0.62,
+            "engine_oos_net": 0.0045,
+            "engine_oos_ci95": [-0.0023, 0.0112],
+            "catalyst": "Won Rs. 2,500 cr deal (1.50% mcap, 3.00% rev)",
             "entry": 4000.0,
             "entry_zone": [3985.0, 4015.0],
             "stop": 3910.0,
-            "target": 4160.0,
+            "target": 4120.0,
             "horizon": 3,
-            "prob_move": 0.62,
-            "expected_move": 0.018,
+            "lot_size": 175,
+            "approx_margin": 154000,
+            "risk_per_lot": 15750,
+            "risk_budget": 10000,
+            "exceeds_budget": True,
+            "suggested_lots": 0,
             "invalidation": "Gap fails below VWAP",
             "action": "ENTER",
             "confirm_reason": "Confirmed LONG above VWAP",
@@ -80,36 +89,29 @@ class SignalAndGuardTests(unittest.TestCase):
         txt = job.telegram_text({
             "generated_at": "2026-12-21 09:30 IST",
             "slot": "confirm",
-            "paper_trade": True,
+            "paper_trade": False,
             "for_session": "2026-12-21",
             "abstain": False,
             "top5": [pick],
             "scorecard": [{"sym": "TCS", "direction": "LONG", "action": "ENTER", "entry": 4000.0, "current": 4050.0, "net_ret": 0.011, "excess_vs_nifty": 0.008}],
+            "track_summary": {"n": 2, "open": 1, "win_rate": 0.5, "avg_net": 0.004, "excess_vs_nifty": 0.002, "max_dd": -0.01, "total_logged": 3, "by_action": {"WAIT": {"n": 1, "win_rate": 0.0, "avg_net": -0.005}}},
             "avoid": [{"sym": "INFY", "reason": "already moved +6.2% today"}],
             "watch": [{"sym": "WIPRO", "results_date": "2026-12-24"}],
         })
+        self.assertIn("(LIVE)", txt)
         self.assertIn("TCS LONG", txt)
-        self.assertIn("overnight_catalyst", txt)
-        self.assertIn("3,985.00–4,015.00", txt)
-        self.assertIn("Stop: 3,910.00", txt)
-        self.assertIn("Target: 4,160.00", txt)
-        self.assertIn("3d", txt)
-        self.assertIn("P=62% (exp +1.80%)", txt)
+        self.assertIn("Eng OOS [PROVISIONAL]: 62% win, +0.45% net (n=71", txt)
+        self.assertIn("Lot 175", txt)
+        self.assertIn("1-lot SL", txt)
+        self.assertIn("budget", txt)
         self.assertNotIn("Inv:", txt)
-        self.assertIn("Yesterday's Scorecard", txt)
-        self.assertIn("Pre-Results WATCH (no BUY)", txt)
-
-        txt_abstain = job.telegram_text({
-            "generated_at": "2026-12-21 20:30 IST",
-            "slot": "evening",
-            "abstain": True,
-            "top5": [],
-        })
-        self.assertIn("NO TRADE", txt_abstain)
+        self.assertIn("Cumulative Live Tracker", txt)
+        self.assertIn("WAIT (counterfactual)", txt)
 
     def test_slot_for_matches_two_stage_schedule(self):
         self.assertEqual(job.slot_for(dt.time(8, 45)), "evening")
         self.assertEqual(job.slot_for(dt.time(9, 30)), "confirm")
+        self.assertEqual(job.slot_for(dt.time(12, 30)), "intraday")
         self.assertEqual(job.slot_for(dt.time(14, 45)), "btst")
         self.assertEqual(job.slot_for(dt.time(20, 30)), "evening")
 

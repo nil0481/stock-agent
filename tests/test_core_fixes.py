@@ -135,5 +135,17 @@ class CoreFixesTests(unittest.TestCase):
         self.assertAlmostEqual(mat["pct_rev"], 0.0625)
 
 
+    def test_credit_rating_and_proposed_notice_classification(self):
+        # Routine CRISIL bond/CD rating upgrade or reaffirmation -> neutral (excluded)
+        self.assertEqual(A.classify("Credit Rating", "CRISIL upgraded Certificate of Deposit and Tier II bonds")[0], "neutral")
+        self.assertEqual(A.classify("Credit Rating", "ICRA reaffirmed AAA rating on bank facilities of Rs. 20,178 cr")[0], "neutral")
+        self.assertTrue(A.is_credit_rating_filing("Credit Rating", "CRISIL assigned AA+ for Rs. 20,178 cr bank facilities"))
+        # Proposed / show-cause GST notice -> probability-weighted strength 1 (not strong 2-3)
+        sent, strength, _ = A.classify("Regulatory Update", "Received show-cause notice for proposed GST demand of Rs. 3,306 crore, being contested")
+        self.assertEqual((sent, strength), ("neg", 1))
+        # Equity-relevant credit rating downgrade -> passes as neg
+        sent_dn, strength_dn, _ = A.classify("Credit Rating", "CARE downgraded long-term bank facilities; outlook revised to negative")
+        self.assertEqual((sent_dn, strength_dn), ("neg", 2))
+
 if __name__ == "__main__":
     unittest.main()

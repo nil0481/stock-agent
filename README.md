@@ -19,6 +19,25 @@ Four-engine momentum scanner for **NSE F&O-enabled stocks only** (2–4 session 
 
 Default scheduler slots: `DAILY_RUN_IST=08:45,09:30,14:45,20:30`.
 
+## Telegram Format (Compact Mobile)
+
+```text
+📡 F&O Radar (LIVE) · 20:30 Evening · 21 Dec
+✅ ENTER (1)
+🟢 CROMPTON LONG · Catalyst · sc65 · PROVISIONAL
+Order ₹125cr (0.9% mcap) · Entry 223.5-228.0 · SL 211.6 · Tgt 244.3 · 3d
+Lot 2150 · Margin ₹95.0k · SL risk ₹9.2k
+🟡 ENTER-WATCH (1)
+🔴 OIL SHORT · Brokerage · sc67 · UNVALIDATED
+Citi downgrade · Entry 421.6-426.1 · SL 437.2 · Tgt 406.1 · 3d
+Lot 1400 · Margin ₹1.31L · SL risk ₹18.7k ⚠️ over budget
+👀 WATCH: BPCL SHORT (show-cause ₹3,306cr) · +2 more
+⏳ WAIT/DROP: BSE, LTF (2)
+🚫 No trade: Pre-Results, Daily Momentum
+📊 Tracker: ENTER 6 open · 0 closed · win — · net —
+🔗 Dashboard
+```
+
 ## Commands & Environment Variables
 
 ```powershell

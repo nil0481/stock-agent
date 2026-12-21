@@ -226,9 +226,9 @@ class OvernightSlotTests(unittest.TestCase):
             self.assertTrue(any(r["sym"] == "RELIANCE" and r["slot_group"] == "overnight" and r["action"] == "CANCEL" for r in trk_rows))
 
             msg = job.telegram_text(res)
-            self.assertIn("08:45 Overnight Update", msg)
+            self.assertIn("08:45 Overnight", msg)
             self.assertIn("CANCEL", msg)
-            self.assertIn("New Overnight Catalyst WATCH", msg)
+            self.assertIn("New Overnight WATCH", msg)
             self.assertIn("BPCL", msg)
             self.assertNotIn("Invalidation", msg)
 

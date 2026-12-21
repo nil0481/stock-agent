@@ -217,13 +217,12 @@ class V3AcceptanceTests(unittest.TestCase):
             "track_summary": {"tracking_start_date": "2026-12-21", "n": 0, "open": 1, "by_engine": {"results_pead": {"n": 0, "open": 1}}},
         })
         self.assertIn("(LIVE)", txt)
-        self.assertIn("Pre-Results Anticipation", txt)
-        self.assertIn("Brokerage Action", txt)
-        self.assertIn("Catalyst", txt)
-        self.assertIn("Daily Momentum", txt)
-        self.assertIn("NO TRADE", txt)
-        self.assertIn("WATCH-BIAS", txt)
+        self.assertIn("WATCH", txt)
+        self.assertIn("TCS LONG", txt)
+        self.assertIn("No trade", txt)
+        self.assertIn("Pre-Results, Brokerage, Catalyst, Daily Momentum", txt)
         self.assertNotIn("Inv:", txt)
+        self.assertNotIn("Invalidation", txt)
 
 
 if __name__ == "__main__":

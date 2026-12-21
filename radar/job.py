@@ -728,160 +728,252 @@ def esc(s):
     return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _engine_stat_line(p):
-    st_ = p.get("engine_status") or "PROVISIONAL"
-    n = p.get("engine_oos_n") or 0
-    w = p.get("engine_oos_win")
-    exp = p.get("engine_oos_net")
-    if p.get("engine") == "brokerage_action":
-        return "UNVALIDATED (no backtest; live-track only)"
-    if n <= 0 or w is None or exp is None:
-        return f"{st_} (n={n})"
-    return f"{st_} · {w * 100:.0f}% win, {exp * 100:+.2f}% net (n={n})"
+_ENG_SHORT = {
+    "overnight_catalyst": "Catalyst",
+    "brokerage_action": "Brokerage",
+    "pre_results_anticipation": "Pre-Results",
+    "results_pead": "PEAD",
+    "oi_quadrant": "OI Quadrant",
+    "sector_laggard": "Sector Laggard",
+    "pullback_breakout": "Pullback",
+}
+
+_GROUP_SHORT = [
+    ("pre_results", "Pre-Results"),
+    ("brokerage", "Brokerage"),
+    ("catalyst", "Catalyst"),
+    ("daily_momentum", "Daily Momentum"),
+]
+
+
+def _trunc(txt, max_len=60):
+    s = " ".join((txt or "").split())
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1].rstrip(" ,;:-·") + "…"
+
+
+def _fmt_rs_compact(v):
+    if v is None:
+        return "—"
+    v = float(v)
+    av = abs(v)
+    sign = "-" if v < 0 else ""
+    if av >= 100000:
+        return f"{sign}₹{av / 100000:.2f}L"
+    if av >= 1000:
+        return f"{sign}₹{av / 1000:.1f}k"
+    return f"{sign}₹{av:.0f}"
+
+
+def _compact_catalyst(txt, max_len=60):
+    import re
+    s = " ".join((txt or "").split())
+    s = re.sub(r"\bRs\.?\s*", "₹", s)
+    s = re.sub(r"(₹[\d,]+(?:\.\d+)?)\s+cr\b", r"\1cr", s, flags=re.I)
+    return _trunc(s, max_len)
+
+
+def _header_slot_and_date(r):
+    slot = r.get("slot") or "evening"
+    gen = (r.get("generated_at") or "").replace(" IST", "").strip()
+    date_part, time_part = "", ""
+    if gen:
+        try:
+            gdt = dt.datetime.strptime(gen, "%Y-%m-%d %H:%M")
+            date_part = gdt.strftime("%d %b").lstrip("0")
+            time_part = gdt.strftime("%H:%M")
+        except ValueError:
+            date_part = gen
+    slot_map = {
+        "evening": "20:30 Evening",
+        "overnight": "08:45 Overnight",
+        "confirm": "09:30 Confirm",
+        "btst": "14:45 BTST",
+        "intraday": f"Intraday {time_part}".strip() if time_part else "Intraday",
+    }
+    hdr_slot = slot_map.get(slot, r.get("slot_label") or slot)
+    return f"{hdr_slot} · {date_part}".strip(" ·")
+
+
+def _pick_tier(p):
+    act = p.get("action")
+    if act == "WATCH-BIAS" or (not act and p.get("bias_only")):
+        return "WATCH"
+    if act == "ENTER-WATCH" or (not act and (p.get("exceeds_budget") or p.get("over_budget_flag"))):
+        return "ENTER-WATCH"
+    if act in ("WAIT", "DROP"):
+        return act
+    return "ENTER"
 
 
 def format_pick_line(p):
-    """Readable multi-line Telegram block (NO invalidation line)."""
+    """Compact 3-line mobile Telegram block (NO invalidation line, NO win%/n/CI)."""
     ez = p.get("entry_zone") or [p.get("entry"), p.get("entry")]
-    ez_txt = f"{A.inr(ez[0], 2)}–{A.inr(ez[1], 2)}"
     dir_emoji = "🟢" if p.get("direction") == "LONG" else "🔴"
-    act_map = {"ENTER": "✅ ENTER", "ENTER-WATCH": "🟡 ENTER-WATCH", "WATCH-BIAS": "👀 WATCH-BIAS", "WAIT": "⏳ WAIT", "DROP": "❌ DROP"}
-    act = f" · {act_map.get(p['action'], esc(p['action']))}" if p.get("action") else ""
+    eng_lbl = _ENG_SHORT.get(p.get("engine"), p.get("engine") or "Radar")
+    st_ = "UNVALIDATED" if p.get("engine") == "brokerage_action" else (p.get("engine_status") or "")
+    st_tag = f" · {esc(st_)}" if st_ in ("PROVISIONAL", "UNVALIDATED") else ""
 
-    lines = [
-        f"{dir_emoji} <b>{esc(p['sym'])} {esc(p['direction'])}</b> · sc {p.get('score', 0):.0f} · <code>{esc(p['engine'])}</code>{act}",
-        f"💡 {esc(p['catalyst'])}",
-        f"📍 Entry: {ez_txt}  |  🛑 Stop: {A.inr(p.get('stop'), 2)}  |  🎯 Target: {A.inr(p.get('target'), 2)}",
-        f"⏱️ {p.get('horizon', 3)}d  |  📊 {_engine_stat_line(p)}",
-    ]
+    line1 = f"{dir_emoji} <b>{esc(p['sym'])} {esc(p['direction'])}</b> · {esc(eng_lbl)} · sc{p.get('score', 0):.0f}{st_tag}"
 
+    tags = []
+    if p.get("vol_pace") is not None:
+        tags.append(f"vol {p['vol_pace']:.1f}x")
+    if p.get("live_oi_doi") is not None:
+        tags.append(f"OI {p['live_oi_doi'] * 100:+.0f}%")
+    tag_s = " · ".join(tags)
+    raw_cat = p.get("catalyst") or p.get("why") or ""
+    if tag_s:
+        drv = _compact_catalyst(raw_cat, max(20, 60 - len(tag_s) - 3))
+        drv_full = f"{drv} · {tag_s}" if drv else tag_s
+    else:
+        drv_full = _compact_catalyst(raw_cat, 60)
+
+    ez_txt = f"{A.inr(ez[0], 1)}-{A.inr(ez[1], 1)}"
+    line2 = (
+        f"{esc(drv_full)} · Entry {ez_txt} · SL {A.inr(p.get('stop'), 1)} · "
+        f"Tgt {A.inr(p.get('target'), 1)} · {p.get('horizon', 3)}d"
+    )
+
+    lines = [line1, line2]
     if p.get("lot_size"):
-        lot_s = f"📦 Lot {p['lot_size']}"
-        if p.get("approx_margin"):
-            lot_s += f" | Margin ~₹{A.inr(p['approx_margin'])}"
-        if p.get("risk_per_lot"):
-            lot_s += f" | 1-lot SL ₹{A.inr(p['risk_per_lot'])}"
-        if p.get("exceeds_budget"):
-            lot_s += f" ⚠️ (ENTER-WATCH: &gt;₹{A.inr(p.get('risk_budget', 10000))} budget)"
-        elif p.get("suggested_lots") is not None:
-            lot_s += f" | Lots: {p['suggested_lots']}"
-        lines.append(lot_s)
-
-    if p.get("confirm_reason"):
-        lines.append(f"↳ {esc(p['confirm_reason'])}")
+        over = " ⚠️ over budget" if (p.get("exceeds_budget") or p.get("over_budget_flag")) else ""
+        line3 = (
+            f"Lot {p['lot_size']} · Margin {_fmt_rs_compact(p.get('approx_margin'))} · "
+            f"SL risk {_fmt_rs_compact(p.get('risk_per_lot'))}{over}"
+        )
+        lines.append(line3)
     return "\n".join(lines)
+
+
+def _compact_global_line(g):
+    if not isinstance(g, dict):
+        return "S&P n/a · Nasdaq n/a · Crude n/a · USDINR n/a"
+    defaults = [("sp500", "S&P"), ("nasdaq", "Nasdaq"), ("crude", "Crude"), ("usdinr", "USDINR"), ("gift_nifty", "GIFT Nifty")]
+    parts = []
+    for k, lbl in defaults:
+        row = g.get(k) or {}
+        if k == "gift_nifty" and not row.get("ok"):
+            continue
+        if k == "crude":
+            chg = row.get("chg")
+            parts.append(f"Crude {chg * 100:+.1f}%" if chg is not None else "Crude n/a")
+        else:
+            disp = row.get("display") or f"{row.get('label') or lbl} n/a"
+            parts.append(disp)
+    return " · ".join(parts) if parts else "S&P n/a · Nasdaq n/a · Crude n/a · USDINR n/a"
 
 
 def telegram_text(r):
     url = os.getenv("DASHBOARD_URL", "http://localhost:8379")
     slot = r.get("slot") or "evening"
-    slot_lbl = r.get("slot_label") or SLOT_LABEL.get(slot, slot)
     mode = "PAPER" if r.get("paper_trade", False) else "LIVE"
-    L = [f"📡 <b>NSE F&amp;O Momentum ({mode})</b>\n🕒 {esc(slot_lbl)} · {r['generated_at']}"]
+    L = [f"📡 <b>F&amp;O Radar ({mode})</b> · {esc(_header_slot_and_date(r))}"]
+
     fr = r.get("freshness") or {}
     if fr.get("stale"):
-        L.append(f"\n⚠️ <b>STALE DATA</b>: {esc('; '.join(fr.get('reasons') or ['stale']))}\nNo ENTER signals emitted.")
+        L.append(f"⚠️ STALE: {esc('; '.join(fr.get('reasons') or ['stale']))} (no ENTER)")
 
     if slot == "overnight":
-        g_line = ((r.get("global_overnight") or {}).get("summary_line")
-                  or "S&P n/a | Nasdaq n/a | Brent n/a | USDINR n/a | GIFT Nifty n/a")
-        L.append(f"\n🌍 <b>Global</b>: {esc(g_line)}")
-        if r.get("no_picks_to_update"):
-            L.append("\nℹ️ <b>NO PICKS TO UPDATE</b>\nNo pending picks from prior 20:30 evening scan.")
+        L.append(f"🌍 Global: {esc(_compact_global_line(r.get('global_overnight')))}")
+        ov_rows = r.get("overnight_decisions") or []
+        if r.get("no_picks_to_update") or not ov_rows:
+            L.append("ℹ️ NO PICKS TO UPDATE")
         else:
-            ov_rows = r.get("overnight_decisions") or []
-            if not ov_rows:
-                L.append("\nℹ️ <b>NO PICKS TO UPDATE</b>")
-            else:
-                L.append("\n📋 <b>Evening Picks Overnight Check</b>")
-                st_emoji = {"KEEP": "✅ KEEP", "DOWNGRADE-TO-WATCH": "⚠️ DOWNGRADE-TO-WATCH", "CANCEL": "❌ CANCEL"}
-                for p in ov_rows:
-                    de = "🟢" if p.get("direction") == "LONG" else "🔴"
-                    se = st_emoji.get(p.get("overnight_status"), esc(p.get("overnight_status")))
-                    L.append(
-                        f"{se} · {de} <b>{esc(p['sym'])} {esc(p['direction'])}</b> (<code>{esc(p['engine'])}</code>)\n"
-                        f"↳ {esc(p.get('overnight_reason', ''))}"
-                    )
-                    for fl in (p.get("overnight_ann_flags") or [])[:2]:
-                        L.append(f"  📰 {esc(fl)}")
+            st_lbl = {"KEEP": "✅ KEEP", "DOWNGRADE-TO-WATCH": "⚠️ WATCH", "CANCEL": "❌ CANCEL"}
+            for p in ov_rows:
+                st_txt = st_lbl.get(p.get("overnight_status"), esc(p.get("overnight_status")))
+                base = f"{st_txt} {esc(p['sym'])} {esc(p['direction'])}"
+                if p.get("overnight_status") == "KEEP":
+                    flags = p.get("overnight_ann_flags") or []
+                    if flags:
+                        base += f" — {esc(_trunc(flags[0], 45))}"
+                else:
+                    base += f" — {esc(_trunc(p.get('overnight_reason', ''), 48))}"
+                L.append(base)
         ncw = r.get("new_catalyst_watch") or []
         if ncw:
-            L.append("\n🔎 <b>New Overnight Catalyst WATCH</b>")
-            for w in ncw[:6]:
-                de = "🟢" if w.get("direction") == "LONG" else "🔴"
-                L.append(f"• {de} <b>{esc(w['sym'])} {esc(w['direction'])}</b> — {esc(w['catalyst'][:95])}")
-        L.append(f"\n🔗 {url}")
+            w0 = ncw[0]
+            more = f" · +{len(ncw) - 1} more" if len(ncw) > 1 else ""
+            w_txt = _trunc(f"{w0['sym']} {w0['direction']} ({_compact_catalyst(w0.get('catalyst', ''), 36)})", 60)
+            L.append(f"👀 New Overnight WATCH: {esc(w_txt)}{more}")
+        L.append(f'🔗 <a href="{esc(url)}">Dashboard</a>')
         return "\n".join(L)
 
     if slot == "confirm" and r.get("no_picks_to_confirm"):
-        L.append("\nℹ️ <b>NO PICKS TO CONFIRM</b>\nNo pending picks from prior 20:30 evening scan.")
+        L.append("ℹ️ NO PICKS TO CONFIRM (no prior 20:30 picks)")
     else:
         bg = r.get("by_group") or {}
-        sections = [
-            ("pre_results", "🔮 <b>Pre-Results Anticipation</b>"),
-            ("brokerage", "🏦 <b>Brokerage Action</b>"),
-            ("catalyst", "📰 <b>Catalyst</b>"),
-            ("daily_momentum", "⚡ <b>Daily Momentum</b>"),
-        ]
-        for grp_key, title in sections:
-            rows = (bg.get(grp_key) or [])[:5]
-            extra_note = ""
-            if grp_key == "brokerage" and r.get("brokerage_source_status") == "data-source-pending":
-                extra_note = " (data-source-pending)"
-            if not rows:
-                L.append(f"\n{title}{extra_note}\n• NO TRADE")
+        plain_enter, enter_watch, watch_bias = [], [], []
+        active_groups = set()
+        for grp_key, _ in _GROUP_SHORT:
+            for p in (bg.get(grp_key) or [])[:5]:
+                tier = _pick_tier(p)
+                if tier == "ENTER":
+                    plain_enter.append(p)
+                    active_groups.add(grp_key)
+                elif tier == "ENTER-WATCH":
+                    enter_watch.append(p)
+                    active_groups.add(grp_key)
+                elif tier == "WATCH":
+                    watch_bias.append(p)
+
+        if plain_enter:
+            L.append(f"✅ <b>ENTER ({len(plain_enter)})</b>")
+            for p in plain_enter[:5]:
+                L.append(format_pick_line(p))
+        if enter_watch:
+            if not plain_enter:
+                L.append("⚠️ <b>No ENTER today — watch only</b>")
+            L.append(f"🟡 <b>ENTER-WATCH ({len(enter_watch)})</b>")
+            for p in enter_watch[:5]:
+                L.append(format_pick_line(p))
+
+        # WATCH list: WATCH-BIAS + catalyst_watch, max 3 items (<=60 chars each), then +N more
+        watch_items = []
+        for p in watch_bias:
+            watch_items.append(_trunc(f"{p['sym']} {p['direction']} ({_compact_catalyst(p.get('catalyst', ''), 40)})", 60))
+        for w in (r.get("catalyst_watch") or []):
+            watch_items.append(_trunc(f"{w['sym']} {w['direction']} ({_compact_catalyst(w.get('catalyst', ''), 40)})", 60))
+        if watch_items:
+            rem = max(0, len(watch_items) - 3)
+            shown = watch_items[:3]
+            if len(shown) == 1 and rem == 0:
+                L.append(f"👀 <b>WATCH</b>: {esc(shown[0])}")
             else:
-                L.append(f"\n{title}{extra_note}")
-                for p in rows:
-                    L.append("\n" + format_pick_line(p))
+                more = f" · +{rem} more" if rem else ""
+                L.append(f"👀 <b>WATCH</b>: {esc(shown[0])}")
+                for idx, it in enumerate(shown[1:], start=1):
+                    suf = more if idx == len(shown) - 1 else ""
+                    L.append(f"  · {esc(it)}{suf}")
 
-    cw = r.get("catalyst_watch") or []
-    if cw:
-        L.append("\n🔎 <b>Catalyst WATCH</b> (material, below ENTER threshold)")
-        for w in cw[:4]:
-            L.append(f"• <b>{esc(w['sym'])} {esc(w['direction'])}</b> (sc {w['score']}) — {esc(w['catalyst'][:90])}")
+        # WAIT/DROP: one line, symbols only + count (no reasons)
+        wd = r.get("wait_drop") or []
+        if wd:
+            syms_u = list(dict.fromkeys(p["sym"] for p in wd))
+            L.append(f"⏳ <b>WAIT/DROP</b>: {', '.join(esc(s) for s in syms_u)} ({len(wd)})")
 
-    wd = r.get("wait_drop") or []
-    if wd:
-        L.append("\n⏳ <b>WAIT / DROP at Confirmation</b>")
-        for p in wd[:6]:
-            ae = "⏳ WAIT" if p.get("action") == "WAIT" else "❌ DROP"
-            L.append(f"• <b>{esc(p['sym'])} {esc(p['direction'])}</b> ({esc(p['engine'])}) · {ae} — {esc(p.get('confirm_reason', ''))}")
+        # Empty sections collapsed into one line
+        empty_names = [lbl for k, lbl in _GROUP_SHORT if k not in active_groups]
+        if empty_names:
+            L.append(f"🚫 <b>No trade</b>: {', '.join(empty_names)}")
 
     sc = r.get("scorecard") or []
-    if sc:
-        L.append("\n🧾 <b>Last Session Scorecard</b> (net of 0.15% cost vs Nifty)")
-        for row in sc[:6]:
-            pnl = A.pct(row.get("net_ret"), 2) if row.get("net_ret") is not None else "n/a"
-            ex = A.pct(row.get("excess_vs_nifty"), 2) if row.get("excess_vs_nifty") is not None else "n/a"
-            de = "🟢" if row.get("direction") == "LONG" else "🔴"
-            ae = {"ENTER": "✅", "ENTER-WATCH": "🟡", "WAIT": "⏳", "DROP": "❌", "WATCH-BIAS": "👀"}.get(row.get("action"), "•")
-            L.append(
-                f"{de} <b>{esc(row['sym'])}</b> {ae} {esc(row['action'])} · "
-                f"{A.inr(row.get('entry'), 2)} → {A.inr(row.get('current'), 2)} | Net: {pnl} | vs Nifty: {ex}"
-            )
+    for row in sc[:3]:
+        pnl = A.pct(row.get("net_ret"), 1) if row.get("net_ret") is not None else "n/a"
+        ex = A.pct(row.get("excess_vs_nifty"), 1) if row.get("excess_vs_nifty") is not None else "n/a"
+        L.append(f"🧾 <b>{esc(row['sym'])}</b> {pnl} net · vs Nifty {ex}")
 
     ts = r.get("track_summary")
     if ts:
-        L.append(f"\n📊 <b>Cumulative Tracker</b> (since {esc(ts.get('tracking_start_date', ''))})")
-        if ts.get("n", 0) > 0:
-            L.append(
-                f"• Overall ENTER: {ts['n']} closed ({ts['win_rate'] * 100:.0f}% win) · {ts['open']} open · "
-                f"net {A.pct(ts['avg_net'], 2)} · exNifty {A.pct(ts.get('excess_vs_nifty'), 2)} · DD {A.pct(ts.get('max_dd'), 2)}"
-            )
-        else:
-            L.append(f"• Overall ENTER: 0 closed · {ts.get('open', 0)} open")
-        for eng, g in (ts.get("by_engine") or {}).items():
-            if g.get("n", 0) > 0 or g.get("open", 0) > 0:
-                L.append(f"  · {esc(eng)}: {g['n']} closed ({g['open']} open)" + (f", {g['win_rate']*100:.0f}% win, net {A.pct(g['avg_net'], 2)}" if g.get("n") else ""))
+        n = ts.get("n", 0)
+        opn = ts.get("open", 0)
+        win_s = f"{ts['win_rate'] * 100:.0f}%" if (n > 0 and ts.get("win_rate") is not None) else "—"
+        net_s = A.pct(ts["avg_net"], 1) if (n > 0 and ts.get("avg_net") is not None) else "—"
+        L.append(f"📊 <b>Tracker</b>: ENTER {opn} open · {n} closed · win {win_s} · net {net_s}")
 
-    av = r.get("avoid") or []
-    if av:
-        L.append("\n⛔ <b>Avoid / Filtered</b>")
-        for a in av[:5]:
-            L.append(f"• <b>{esc(a['sym'])}</b> — {esc(a['reason'])}")
-
-    L.append(f"\n🔗 {url}")
+    L.append(f'🔗 <a href="{esc(url)}">Dashboard</a>')
     return "\n".join(L)
 
 

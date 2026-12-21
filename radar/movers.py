@@ -1,4 +1,4 @@
-"""Two-stage confirmation (09:30), data freshness gate, full-history zero-lookahead tracker, and daily scorecard."""
+"""Two-stage confirmation (09:30), freshness gate, permanent ENTER/WAIT/DROP live tracker, sizing, and scorecard."""
 import datetime as dt
 import json
 import os
@@ -12,9 +12,37 @@ from nse import parse_date
 
 TRACK = Path(__file__).resolve().parent.parent / "data" / "track.json"
 EVENING_FILE = Path(__file__).resolve().parent.parent / "data" / "evening_picks.json"
-STALE_MAX_SEC = 30 * 60  # 30 minutes max staleness during market hours
+STALE_MAX_SEC = 30 * 60
+MARGIN_PCT = 0.22  # approx SPAN + exposure margin for NSE stock futures
 
 HORIZON = dict(E.HORIZON)
+
+
+def compute_sizing(lot_size, entry, stop, risk_budget=None):
+    """Compute F&O lot value, approx margin, 1-lot risk at stop, and suggested lots for budget."""
+    budget = float(risk_budget if risk_budget is not None else os.getenv("RISK_PER_TRADE_INR", "10000"))
+    if not lot_size or lot_size <= 0 or not entry or not stop:
+        return {
+            "lot_size": lot_size or 0,
+            "lot_value": None,
+            "approx_margin": None,
+            "risk_per_lot": None,
+            "risk_budget": round(budget),
+            "suggested_lots": None,
+            "exceeds_budget": False,
+        }
+    lot_val = lot_size * entry
+    risk_lot = lot_size * abs(entry - stop)
+    lots = int(budget // risk_lot) if (risk_lot > 0 and risk_lot <= budget) else 0
+    return {
+        "lot_size": int(lot_size),
+        "lot_value": round(lot_val),
+        "approx_margin": round(lot_val * MARGIN_PCT),
+        "risk_per_lot": round(risk_lot),
+        "risk_budget": round(budget),
+        "suggested_lots": lots,
+        "exceeds_budget": bool(risk_lot > budget),
+    }
 
 
 def check_freshness(now_dt: dt.datetime, live_quotes=None, live_oi=None, prev_bhav=None, ann_age_sec=None, require_live=False):
@@ -61,7 +89,7 @@ def confirm_picks(
     now_dt: dt.datetime,
     ann_age_sec=None,
 ):
-    """Stage B (09:30 confirmation): evaluate each evening pick with gap, open/VWAP, volume pace, OI, and freshness gate.
+    """Stage B (09:30 confirmation): uses `E.confirm_signal_rule` identically to backtest.
     Returns (confirmed_rows, freshness_status). Entry price is confirmation-time price, NEVER prior close."""
     fresh = check_freshness(
         now_dt,
@@ -79,10 +107,13 @@ def confirm_picks(
     for p in evening_picks:
         s = p["sym"]
         row = dict(p)
+        lot_size = p.get("lot_size") or ((prev_bhav or {}).get(s) or {}).get("lot") or 0
         if fresh["stale"]:
             row.update(
                 action="WAIT",
                 stale=True,
+                entry_date=now_dt.date().isoformat(),
+                entry_time=now_dt.strftime("%H:%M"),
                 confirm_reason="STALE: " + "; ".join(fresh["reasons"]) + " (no ENTER emitted)",
                 confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
             )
@@ -94,6 +125,8 @@ def confirm_picks(
             row.update(
                 action="WAIT",
                 stale=True,
+                entry_date=now_dt.date().isoformat(),
+                entry_time=now_dt.strftime("%H:%M"),
                 confirm_reason="STALE: live quote fields incomplete (no ENTER emitted)",
                 confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
             )
@@ -104,10 +137,6 @@ def confirm_picks(
         opn = q["open"]
         prev = q["prev"]
         vwap = q.get("vwap")
-        gap = opn / prev - 1.0
-        chg = last / prev - 1.0
-        is_long = p["direction"] == "LONG"
-
         bars = job.stocks.get(s, {}).get("bars") or []
         avg20_vol = (sum(b.get("v") or 0 for b in bars[-20:]) / min(20, len(bars))) if bars else 0
         vol_pace = None
@@ -117,80 +146,30 @@ def confirm_picks(
         oi_rec = oi_data.get(s) or {}
         live_doi = oi_rec.get("doi")
 
-        # DROP checks
-        drop_why = None
-        if (is_long and gap <= -0.04) or (not is_long and gap >= 0.04):
-            drop_why = f"adverse opening gap {A.pct(gap, 1)}"
-        elif (is_long and chg >= 0.05) or (not is_long and chg <= -0.05):
-            drop_why = f"already spiked {A.pct(chg, 1)}, avoid chasing"
-        elif is_long and chg <= -0.015 and last < opn and (vwap is None or last < vwap):
-            drop_why = f"failed below open & VWAP ({A.pct(chg, 1)})"
-        elif not is_long and chg >= 0.015 and last > opn and (vwap is None or last > vwap):
-            drop_why = f"squeezed above open & VWAP ({A.pct(chg, 1)})"
+        action, reason, st_dict = E.confirm_signal_rule(
+            p["direction"], prev, opn, last, vwap=vwap, vol_pace=vol_pace, live_doi=live_doi
+        )
 
-        if drop_why:
-            row.update(
-                action="DROP",
-                stale=False,
-                gap=gap,
-                live_chg=chg,
-                vwap=vwap,
-                vol_pace=vol_pace,
-                live_oi_doi=live_doi,
-                confirm_reason=drop_why,
-                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
-            )
-            out.append(row)
-            continue
+        atr_val = (A.tech(bars) or {}).get("atr") or max(0.01 * last, abs(p["entry"] - p["stop"]) / 1.5)
+        lv = A.trade_levels(p["direction"], last, atr_val, engine=p["engine"], horizon=p.get("horizon") or 3)
+        sizing = compute_sizing(lot_size, last, lv["stop"] if lv else p.get("stop"))
 
-        # ENTER checks
-        vwap_ok = (vwap is None) or (last >= vwap * 0.997 if is_long else last <= vwap * 1.003)
-        open_ok = (last >= opn * 0.997 and chg >= 0.002) if is_long else (last <= opn * 1.003 and chg <= -0.002)
-        pace_ok = (vol_pace is None) or (vol_pace >= 0.70)
-
-        if open_ok and vwap_ok and pace_ok:
-            atr_val = (A.tech(bars) or {}).get("atr") or max(0.01 * last, abs(p["entry"] - p["stop"]) / 1.5)
-            lv = A.trade_levels(p["direction"], last, atr_val, engine=p["engine"], horizon=p.get("horizon") or 3)
-            row.update(
-                **(lv or {}),
-                action="ENTER",
-                stale=False,
-                entry_time=now_dt.strftime("%H:%M"),
-                entry_date=now_dt.date().isoformat(),
-                gap=gap,
-                live_chg=chg,
-                vwap=vwap,
-                vol_pace=vol_pace,
-                live_oi_doi=live_doi,
-                source_quote=q.get("source"),
-                confirm_reason=(
-                    f"Confirmed {p['direction']} at {A.inr(last, 2)} (gap {A.pct(gap, 1)}, "
-                    f"{'above' if is_long else 'below'} open/VWAP"
-                    + (f", vol pace {vol_pace:.1f}x" if vol_pace is not None else "")
-                    + (f", OI {A.pct(live_doi)}" if live_doi is not None else "")
-                    + ")"
-                ),
-                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
-            )
-        else:
-            why_wait = []
-            if not open_ok:
-                why_wait.append(f"price {A.pct(chg, 1)} vs open")
-            if not vwap_ok:
-                why_wait.append("wrong side of VWAP")
-            if not pace_ok:
-                why_wait.append(f"low volume pace ({vol_pace:.1f}x)")
-            row.update(
-                action="WAIT",
-                stale=False,
-                gap=gap,
-                live_chg=chg,
-                vwap=vwap,
-                vol_pace=vol_pace,
-                live_oi_doi=live_doi,
-                confirm_reason="WAIT: " + ", ".join(why_wait),
-                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
-            )
+        row.update(
+            **(lv or {}),
+            **sizing,
+            action=action,
+            stale=False,
+            entry_time=now_dt.strftime("%H:%M"),
+            entry_date=now_dt.date().isoformat(),
+            gap=st_dict.get("gap"),
+            live_chg=st_dict.get("chg"),
+            vwap=vwap,
+            vol_pace=vol_pace,
+            live_oi_doi=live_doi,
+            source_quote=q.get("source"),
+            confirm_reason=reason,
+            confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
+        )
         out.append(row)
     return out, fresh
 
@@ -211,12 +190,38 @@ def _intraday_after_entry(job, sym, entry_date, entry_time):
         return []
 
 
-def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
-    """Log confirmed ENTER / BTST picks at confirmation-time price.
-    - Preserves FULL history (no 21-day truncation).
-    - Dedupes by (sym, engine, entry_date).
-    - Zero intraday lookahead: on entry_date, checks stop/target ONLY on intraday bars strictly after entry_time.
-    - Reports net P&L (after futures round-trip cost) and excess vs Nifty 50.
+def _summarize_group(rows):
+    closed = [r for r in rows if r.get("closed") and r.get("net_ret") is not None]
+    n = len(closed)
+    if n == 0:
+        return {
+            "n": 0, "open": sum(1 for r in rows if not r.get("closed")),
+            "win_rate": None, "avg_net": None, "median_net": None,
+            "excess_vs_nifty": None, "max_dd": None,
+        }
+    nets = [r["net_ret"] for r in closed]
+    exs = [r["excess_vs_nifty"] for r in closed if r.get("excess_vs_nifty") is not None]
+    eq, peak, max_dd = 1.0, 1.0, 0.0
+    for r in sorted(closed, key=lambda x: x["closed"]):
+        eq *= (1.0 + 0.20 * r["net_ret"])
+        peak = max(peak, eq)
+        max_dd = min(max_dd, eq / peak - 1.0)
+    return {
+        "n": n,
+        "open": sum(1 for r in rows if not r.get("closed")),
+        "win_rate": sum(x > 0 for x in nets) / n,
+        "avg_net": sum(nets) / n,
+        "median_net": st.median(nets),
+        "excess_vs_nifty": (sum(exs) / len(exs)) if exs else None,
+        "max_dd": max_dd,
+    }
+
+
+def track(job, picks_to_log, live_quotes=None, nifty_bars=None):
+    """Permanently log EVERY evening pick and 09:30 ENTER/WAIT/DROP decision (never truncates/overwrites).
+    - Dedupes by (sym, engine, entry_date); re-running the same slot never duplicates or resets closed rows.
+    - Scores ENTER, WAIT, and DROP separately over horizon with 0.15% cost & excess vs Nifty.
+    - Zero intraday lookahead: checks Day-0 stops/targets ONLY on intraday bars strictly after entry_time.
     """
     try:
         log = json.loads(TRACK.read_text())
@@ -226,34 +231,54 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
     cost_bps = float(os.getenv("FUTURES_COST_BPS", "15"))
     cost_rt = cost_bps / 10000.0
     today = job.today.isoformat()
-    have = {(r["sym"], r.get("engine") or r.get("kind"), r.get("entry_date") or (r.get("first_seen") or "")[:10]) for r in log}
+    by_key = {
+        (r["sym"], r.get("engine") or r.get("kind"), r.get("entry_date") or (r.get("first_seen") or "")[:10]): r
+        for r in log
+    }
 
-    for s in confirmed_signals:
-        action = s.get("action", "ENTER")
-        if action != "ENTER" or not s.get("entry"):
-            continue
+    for s in picks_to_log:
         eng = s.get("engine") or s.get("kind") or "unknown"
         edate = s.get("entry_date") or today
-        key = (s["sym"], eng, edate)
-        if key in have:
+        entry_px = s.get("entry")
+        if not entry_px:
             continue
-        have.add(key)
+        key = (s["sym"], eng, edate)
+        action = s.get("action") or "ENTER"
         direction = s.get("direction") or ("LONG" if "BUY" in (s.get("signal") or "") else "SHORT")
-        log.append({
+        if key in by_key:
+            existing = by_key[key]
+            # Never overwrite or reset closed trades; only update PENDING -> confirmed action on same day before close
+            if not existing.get("closed") and existing.get("action") == "PENDING" and action in ("ENTER", "WAIT", "DROP"):
+                existing.update(
+                    action=action,
+                    entry=entry_px,
+                    stop=s.get("stop"),
+                    target=s.get("target"),
+                    entry_time=s.get("entry_time") or job.now.strftime("%H:%M"),
+                    confirm_reason=s.get("confirm_reason") or "",
+                )
+            continue
+
+        row = {
             "sym": s["sym"],
             "name": s.get("name", s["sym"]),
             "direction": direction,
             "engine": eng,
+            "action": action,
             "entry_date": edate,
             "entry_time": s.get("entry_time") or job.now.strftime("%H:%M"),
             "first_seen": s.get("confirm_time") or job.now.strftime("%Y-%m-%d %H:%M"),
-            "entry": s["entry"],
+            "entry": entry_px,
             "target": s.get("target"),
             "stop": s.get("stop"),
+            "lot_size": s.get("lot_size") or 0,
             "horizon": s.get("horizon") or HORIZON.get(eng, 3),
             "cost_bps": cost_bps,
             "catalyst": s.get("catalyst") or s.get("why") or "",
-        })
+            "confirm_reason": s.get("confirm_reason") or "",
+        }
+        log.append(row)
+        by_key[key] = row
 
     nifty_map = {b["d"]: b for b in (nifty_bars or [])}
     live_nifty = None
@@ -268,7 +293,7 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
         sym = r["sym"]
         edate = r.get("entry_date") or (r.get("first_seen") or "")[:10]
         etime = r.get("entry_time") or (r.get("first_seen") or "09:30")[11:16]
-        is_long = (r.get("direction") or ("LONG" if "BUY" in (r.get("signal") or "") else "SHORT")) == "LONG"
+        is_long = (r.get("direction") or "LONG") == "LONG"
         horizon = r.get("horizon") or HORIZON.get(r.get("engine") or r.get("kind"), 3)
 
         bars = list(job.stocks.get(sym, {}).get("bars") or [])
@@ -281,8 +306,7 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
         if q and q.get("last") and (q.get("time") or "").startswith(job.now.strftime("%d-%b-%Y")) and (not bars or bars[-1]["d"] < today):
             bars.append({"d": today, "o": q.get("open"), "h": q.get("high") or q["last"], "l": q.get("low") or q["last"], "c": q["last"], "live": True})
 
-        exit_px, exit_d, status, used = None, None, None, 0
-        # Day 0: ONLY evaluate stop/target using intraday bars strictly AFTER `entry_time` (no pre-entry lookahead!)
+        exit_px, exit_d, status, exit_reason, used = None, None, None, None, 0
         d0_bars = [b for b in bars if b["d"] == edate]
         if d0_bars:
             used = 1
@@ -291,13 +315,12 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
                 hit_stop = r.get("stop") and (ib["l"] <= r["stop"] if is_long else ib["h"] >= r["stop"])
                 hit_tgt = r.get("target") and (ib["h"] >= r["target"] if is_long else ib["l"] <= r["target"])
                 if hit_stop:
-                    exit_px, exit_d, status = r["stop"], edate, "stopped (intraday)"
+                    exit_px, exit_d, exit_reason, status = r["stop"], edate, "stop", "stopped (intraday)"
                     break
                 if hit_tgt:
-                    exit_px, exit_d, status = r["target"], edate, "target hit (intraday)"
+                    exit_px, exit_d, exit_reason, status = r["target"], edate, "target", "target hit (intraday)"
                     break
 
-        # Subsequent sessions strictly AFTER `edate`
         if not status:
             after = [b for b in bars if b["d"] > edate]
             for k, b in enumerate(after):
@@ -308,19 +331,19 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
                 if hit_stop:
                     gap_through = o and (o <= r["stop"] if is_long else o >= r["stop"])
                     exit_px = o if gap_through else r["stop"]
-                    exit_d, status = b["d"], "stopped (gapped through)" if gap_through else "stopped"
+                    exit_d, exit_reason, status = b["d"], "stop", "stopped (gapped through)" if gap_through else "stopped"
                     break
                 if hit_tgt:
                     gap_through = o and (o >= r["target"] if is_long else o <= r["target"])
                     exit_px = o if gap_through else r["target"]
-                    exit_d, status = b["d"], "target hit (gapped through)" if gap_through else "target hit"
+                    exit_d, exit_reason, status = b["d"], "target", "target hit (gapped through)" if gap_through else "target hit"
                     break
                 if used >= horizon and not b.get("live"):
-                    exit_px, exit_d, status = b["c"], b["d"], "closed at horizon"
+                    exit_px, exit_d, exit_reason, status = b["c"], b["d"], "horizon", "closed at horizon"
                     break
 
         if status:
-            r.update(closed=exit_d, exit=exit_px)
+            r.update(closed=exit_d, exit=exit_px, exit_reason=exit_reason)
 
         last = exit_px or (q.get("last") if q and q.get("last") else None) or (bars[-1]["c"] if bars else None)
         if not last:
@@ -328,7 +351,6 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
         raw_ret = (last / r["entry"] - 1.0) if is_long else -(last / r["entry"] - 1.0)
         net_ret = raw_ret - cost_rt
 
-        # Benchmark Nifty return from edate..exit_or_latest
         end_d = exit_d or (bars[-1]["d"] if bars else today)
         nifty_ret = None
         if nifty_map:
@@ -346,6 +368,7 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
         r["ret"] = last / r["entry"] - 1.0
         r["with_signal"] = raw_ret
         r["net_ret"] = net_ret
+        r["win"] = bool(net_ret > 0)
         r["nifty_ret"] = nifty_ret
         r["excess_vs_nifty"] = (net_ret - nifty_ret) if nifty_ret is not None else None
         r["sessions"] = used
@@ -354,24 +377,23 @@ def track(job, confirmed_signals, live_quotes=None, nifty_bars=None):
 
     A.atomic_write(TRACK, json.dumps(log, indent=1))
 
-    closed = [r for r in log if r.get("closed") and r.get("net_ret") is not None]
-    summary = None
-    if closed:
-        nets = [r["net_ret"] for r in closed]
-        exs = [r["excess_vs_nifty"] for r in closed if r.get("excess_vs_nifty") is not None]
-        summary = {
-            "n": len(closed),
-            "win_rate": sum(x > 0 for x in nets) / len(nets),
-            "avg_net": sum(nets) / len(nets),
-            "median_net": st.median(nets),
-            "excess_vs_nifty": (sum(exs) / len(exs)) if exs else None,
-            "open": sum(1 for r in log if not r.get("closed")),
-        }
+    enter_rows = [r for r in log if r.get("action", "ENTER") == "ENTER"]
+    wait_rows = [r for r in log if r.get("action") == "WAIT"]
+    drop_rows = [r for r in log if r.get("action") == "DROP"]
+    summary = {
+        **_summarize_group(enter_rows),
+        "by_action": {
+            "ENTER": _summarize_group(enter_rows),
+            "WAIT": _summarize_group(wait_rows),
+            "DROP": _summarize_group(drop_rows),
+        },
+        "total_logged": len(log),
+    }
     return sorted(log, key=lambda r: r.get("first_seen", ""), reverse=True), summary
 
 
 def daily_scorecard(evening_prev, confirm_rows, tracker_rows):
-    """Build yesterday's Top-5 scorecard: pick, 09:30 action, entry, current/exit, net P&L vs Nifty."""
+    """Build last-session picks scorecard showing ENTER/WAIT/DROP, entry, current/exit, net P&L vs Nifty."""
     by_sym_trk = {}
     for r in tracker_rows:
         key = (r["sym"], r.get("engine") or r.get("kind"))
@@ -383,24 +405,25 @@ def daily_scorecard(evening_prev, confirm_rows, tracker_rows):
         s = p["sym"]
         c = by_sym_conf.get(s) or {}
         t = by_sym_trk.get((s, p["engine"])) or {}
+        act = c.get("action") or t.get("action") or "PENDING"
         rows.append({
             "sym": s,
             "name": p["name"],
             "direction": p["direction"],
             "engine": p["engine"],
-            "action": c.get("action") or ("ENTER" if t else "PENDING"),
-            "confirm_reason": c.get("confirm_reason") or "",
-            "entry": t.get("entry") or (c.get("entry") if c.get("action") == "ENTER" else None),
+            "action": act,
+            "confirm_reason": c.get("confirm_reason") or t.get("confirm_reason") or "",
+            "entry": t.get("entry") or c.get("entry"),
             "current": t.get("last") or c.get("cmp"),
             "net_ret": t.get("net_ret"),
             "excess_vs_nifty": t.get("excess_vs_nifty"),
-            "status": t.get("status") or c.get("action") or "pending",
+            "exit_reason": t.get("exit_reason"),
+            "status": t.get("status") or act.lower(),
         })
     return rows
 
 
 def themes(job, ind_of):
-    """During market hours: industries with 3+ F&O names in NSE's live top-20 gainers or losers."""
     try:
         mv = job.n.fo_movers()
     except RuntimeError:
@@ -428,7 +451,6 @@ def themes(job, ind_of):
 
 
 def live_movers_oi(job):
-    """During market hours: top live F&O gainers and losers enriched with rollover-clean live OI change %."""
     try:
         mv = job.n.fo_movers()
     except RuntimeError:

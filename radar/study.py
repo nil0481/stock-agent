@@ -62,23 +62,24 @@ def measure(bars, ri, ranks):
     return m, rk
 
 
-def bucket_results(f):
+def bucket_results(f, pre_r21=None):
+    """Ex-post reported profit bucket (post-filing Day-1->5d PEAD study; NOT available pre-results)."""
     p, r = f.get("pat_yoy"), f.get("rev_yoy")
     if f.get("loss") and (f.get("pat_prev_year") or 0) > 0:
-        return "turned to loss"
+        return "post-filing: turned to loss"
     if f.get("pat") and f.get("pat_prev_year") is not None and f["pat_prev_year"] <= 0 < f["pat"]:
-        return "turned profitable"
+        return "post-filing: turned profitable"
     if p is None:
         return "n/a"
     if p <= -0.30:
-        return "profit down >30%"
+        return "post-filing: profit down >30%"
     if p <= -0.10:
-        return "profit down 10-30%"
+        return "post-filing: profit down 10-30%"
     if p < 0.10:
-        return "profit flat (±10%)"
+        return "post-filing: profit flat (±10%)"
     if p < 0.30:
-        return "profit up 10-30%"
-    return "profit up >30%" + (" + revenue up >15%" if (r or 0) > .15 else "")
+        return "post-filing: profit up 10-30%"
+    return "post-filing: profit up >30%" + (" + rev >15%" if (r or 0) > .15 else "")
 
 
 def run(progress=print):
@@ -88,21 +89,23 @@ def run(progress=print):
     ranks = daily_ranks(stocks)
     events = []
     for s, x in stocks.items():
-        bars, fil = x["bars"], x["filings"]
+        bars, fil = A.adjust_splits(x["bars"]), x["filings"]
         for i, q in enumerate(fil):
             when = dt.datetime.fromisoformat(q["when"])
             if when.date() < START:
                 break
-            f = A.quarter_facts(fil[i:i + 5])
+            f = A.quarter_facts(fil[i:i + 6])
             ri = A.reaction_index(bars, when)
             mm = measure(bars, ri, ranks)
             if not f or not mm:
                 continue
             m, rk = mm
             pre = A.tech(bars[:ri])
+            # Post-filing 5d drift measured from Day-1 close (ri close -> ri+5 close) so Day-1 reaction is not leaked!
+            pead_5d = A.chain_ret(bars, ri + 1, 5) if (ri is not None and ri + 6 <= len(bars)) else None
             events.append({"sym": s, "type": "results", "when": q["when"], "bucket": bucket_results(f),
                            "pat_yoy": f.get("pat_yoy"), "rev_yoy": f.get("rev_yoy"),
-                           "pre_r21": pre["r21"] if pre else None, **m,
+                           "pre_r21": pre["r21"] if pre else None, **m, "pead_5d": pead_5d,
                            "rank_top": rk.get(s, (0, 999))[1], "rank_bot": rk.get(s, (0, 999, 999))[2]})
         for a in x["anns"]:
             when = parse_date(a.get("an_dt"))

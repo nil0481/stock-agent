@@ -31,12 +31,25 @@ def run(progress=print):
     bars_by = {s: {b["d"]: (i, b) for i, b in enumerate(x["bars"])} for s, x in stocks.items()}
     dates = sorted({b["d"] for x in stocks.values() for b in x["bars"] if b["d"] >= "2026-03-01"})
     oi_dates = set(dates[-(OI_SESSIONS + 1):])
+    # Map each date to previous trading date for strict overnight catalyst window: (prev_close 15:30, next_open 09:15)
+    prev_of = {dates[idx]: dates[idx - 1] for idx in range(1, len(dates))}
     overnight = defaultdict(set)
+
+    def _is_overnight_for(when_dt, session_d_iso):
+        pd = prev_of.get(session_d_iso)
+        if not pd:
+            return False
+        lo = dt.datetime.combine(dt.date.fromisoformat(pd), dt.time(15, 30))
+        hi = dt.datetime.combine(dt.date.fromisoformat(session_d_iso), dt.time(9, 15))
+        return lo < when_dt < hi
+
     for s, x in stocks.items():
-        bars = x["bars"]
+        bars = A.adjust_splits(x["bars"])
+        x["bars"] = bars
         for q in x["filings"]:
-            ri = A.reaction_index(bars, dt.datetime.fromisoformat(q["when"]))
-            if ri is not None:
+            w = dt.datetime.fromisoformat(q["when"])
+            ri = A.reaction_index(bars, w)
+            if ri is not None and _is_overnight_for(w, bars[ri]["d"]):
                 overnight[(s, bars[ri]["d"])].add("results")
         for a in x["anns"]:
             w = parse_date(a.get("an_dt"))
@@ -46,7 +59,7 @@ def run(progress=print):
             if sent == "neutral":
                 continue
             ri = A.reaction_index(bars, w)
-            if ri is not None:
+            if ri is not None and _is_overnight_for(w, bars[ri]["d"]):
                 overnight[(s, bars[ri]["d"])].add(f"news {sent}")
 
     rows = []
@@ -71,8 +84,11 @@ def run(progress=print):
         for s, r in r_today.items():
             sec[ind_of[s]].append(r)
         sec_med = {k_: stx.median(v) for k_, v in sec.items() if len(v) >= 3}
-        oi = fo_oi(job, d) if d in oi_dates else None
+        oi = job.n.fo_bhav(d) if d in oi_dates else None
+        oi_prev = job.n.fo_bhav(dates[k - 1]) if (d in oi_dates and k > 0) else None
         for s, (i, b) in today.items():
+            if oi and s not in oi:
+                continue  # point-in-time F&O constituent only
             bars = stocks[s]["bars"]
             hist = bars[i - 20:i]
             avgv = sum(x["v"] or 0 for x in hist) / 20
@@ -83,16 +99,17 @@ def run(progress=print):
                 "volx": (b["v"] or 0) / avgv if avgv else None,
                 "brk": b["c"] > max(x["h"] for x in hist),
                 "brkdn": b["c"] < min(x["l"] for x in hist),
-                "clv": (b["c"] - b["l"]) / (b["h"] - b["l"]) if b["h"] > b["l"] else 0.5,
+                "clv": A.clv(b),
                 "sec": sec_med.get(ind_of[s]), "secn": len(sec.get(ind_of[s], [])),
                 "cat": sorted(overnight.get((s, d1), ())),
                 "top": s in top, "bot": s in bot,
                 "nr": r_next[s], "ngap": nb["o"] / nb["pc"] - 1 if nb.get("o") else None,
                 "noc": nb["c"] / nb["o"] - 1 if nb.get("o") else None,
             }
-            if oi and s in oi and oi[s][0] > oi[s][1] > -oi[s][0]:
-                prev_oi = oi[s][0] - oi[s][1]
-                f["doi"] = oi[s][1] / prev_oi if prev_oi > 0 else None
+            if oi and s in oi:
+                oi_res = A.clean_oi_change(oi[s], oi_prev.get(s) if oi_prev else None)
+                if oi_res.get("doi") is not None:
+                    f["doi"] = oi_res["doi"]
             rows.append(f)
 
     def agg(g):

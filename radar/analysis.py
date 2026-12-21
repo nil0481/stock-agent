@@ -85,11 +85,11 @@ STRONG_NEG = (
     "default in payment", "default in repayment", "insolvency", "admitted by nclt", "warning letter",
     "import alert", "official action indicated", "enforcement directorate", "suspension of operations",
     "fire at", "fire broke", "explosion", "plant shutdown", "cancellation of licence", "licence cancelled",
-    "guidance cut", "lowered guidance", "cuts guidance", "downgraded",
+    "guidance cut", "lowered guidance", "cuts guidance",
 )
 NEG = (
     "penalty of", "penalty imposed", "imposed a penalty", "demand order", "tax demand", "gst demand",
-    "show cause", "show-cause", "downgrade", "outlook revised to negative", "workers strike",
+    "show cause", "show-cause", "downgraded", "downgrade", "outlook revised to negative", "workers strike",
     "labour strike", "went on strike", "lockout", "termination of contract", "cancellation of order",
     "litigation", "adverse", "resignation of chief executive", "resignation of chief financial",
     "resignation of managing director", "resignation of ceo", "resignation of cfo",
@@ -97,7 +97,7 @@ NEG = (
 )
 STRONG_POS = (
     "letter of award", "letter of acceptance", "highest ever", "record order", "buyback", "buy back",
-    "bonus issue", "rating upgrade", "upgraded", "establishment inspection report", "eir",
+    "bonus issue", "establishment inspection report", "eir",
     "no action indicated", "voluntary action indicated", "final approval", "acquisition of",
     "raises guidance", "raised guidance", "guidance raised", "upward revision",
 )
@@ -112,6 +112,11 @@ GOVERNANCE = (
     "resignation of statutory auditor", "resignation of auditor",
     "default in payment", "default in repayment", "enforcement directorate", "insolvency",
 )
+PROPOSED_TAX_TERMS = (
+    "show cause", "show-cause", "scn", "proposed", "intimation", "alleged", "alleging",
+    "contingent", "being contested", "under appeal", "file an appeal", "no material impact",
+)
+RATING_AGENCIES = ("crisil", "icra", "care", "india ratings", "fitch", "moody", "s&p", "acuite", "brickwork", "infomerics")
 AMOUNT = re.compile(
     r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d+)?)(?:\s*(crore|crores|cr|lakh|lakhs|million|mn|billion|bn)\b)?",
     re.I,
@@ -176,13 +181,35 @@ def _has(words, text):
     return None
 
 
+def is_credit_rating_filing(desc, text):
+    d = (desc or "").lower()
+    t = (text or "").lower()
+    if "credit rating" in d or "rating" in d and any(a in t or a in d for a in RATING_AGENCIES):
+        return True
+    if any(a in t for a in RATING_AGENCIES) and any(k in t for k in ("certificate of deposit", "tier ii", "ncd", "debt instrument", "bank facilities", "commercial paper", "reaffirm", "assigned")):
+        return True
+    return False
+
+
+def is_proposed_notice(desc, text):
+    full = ((desc or "") + " " + (text or "")).lower()
+    return any(k in full for k in PROPOSED_TAX_TERMS)
+
+
 def classify(desc, text, pdf_text=""):
-    """Return (sentiment, strength 1-3, matched keyword). Deterministic keyword rules."""
+    """Return (sentiment, strength 1-3, matched keyword). Deterministic keyword rules.
+    Excludes routine credit-rating upgrades/reaffirmations and distinguishes proposed notices."""
     d = (desc or "").lower()
     full = " ".join([d, (text or "").lower(), (pdf_text or "").lower()[:4000]])
     if any(k in d for k in ROUTINE) and not pdf_text:
         return "neutral", 0, None
-    if ("reaffirm" in full or "reaffirmed" in full) and not any(w in full for w in ("upgrad", "downgrad", "outlook revised")):
+    if is_credit_rating_filing(d, full):
+        # Routine bond/CD/facility rating upgrades & reaffirmations are excluded;
+        # only equity-relevant rating downgrades / negative outlook / default pass.
+        if any(w in full for w in ("downgrad", "outlook revised to negative", "rating watch negative", "default")):
+            return "neg", 2, "rating downgrade"
+        return "neutral", 0, None
+    if ("reaffirm" in full or "reaffirmed" in full) and not any(w in full for w in ("downgrad", "outlook revised to negative")):
         return "neutral", 0, None
     k = _has(RELIEF, full)
     if k:
@@ -192,6 +219,9 @@ def classify(desc, text, pdf_text=""):
         return "neg", 3, k
     k = _has(NEG, full)
     if k:
+        # Show-cause / proposed / contested tax notices are probability-weighted (strength 1)
+        if is_proposed_notice(d, full):
+            return "neg", 1, k
         return "neg", 2, k
     k = _has(STRONG_POS, full)
     if k:
@@ -598,13 +628,13 @@ def signal_from(bucket_, pts, f):
 
 
 def trade_levels(direction, entry, atr_val, engine="", horizon=3):
-    """ATR- and gap-risk-aware entry zone, stop, and target (>=2:1 reward:risk for catalyst/breakouts)."""
+    """ATR-scaled entry zone, stop, and horizon-reachable target (~2.0x ATR)."""
     if not entry or not atr_val or atr_val <= 0:
         return None
     rnd = lambda x: round(round(x / 0.05) * 0.05, 2)
     is_catalyst = "catalyst" in engine or "results" in engine or "news" in engine
-    stop_mult = 1.8 if is_catalyst else 1.5
-    tgt_mult = 3.2 if is_catalyst else (2.5 if horizon >= 3 else 2.2)
+    stop_mult = 1.6 if is_catalyst else 1.5
+    tgt_mult = 2.1 if is_catalyst else 2.0
     zone_half = 0.25 * atr_val
     is_long = direction.upper() in ("LONG", "BUY", "STRONG BUY", "WATCH UP", "WATCH")
     if is_long:

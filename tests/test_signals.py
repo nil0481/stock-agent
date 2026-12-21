@@ -131,10 +131,10 @@ class SignalAndGuardTests(unittest.TestCase):
         lv_std = A.trade_levels("LONG", 100.0, 4.0, engine="pullback_breakout", horizon=3)
         lv_cat = A.trade_levels("SHORT", 100.0, 4.0, engine="overnight_catalyst", horizon=3)
         self.assertEqual(lv_std["stop"], 94.0)
-        self.assertEqual(lv_std["target"], 110.0)
-        self.assertGreaterEqual(lv_std["rr"], 1.5)
-        self.assertEqual(lv_cat["stop"], 107.2)
-        self.assertEqual(lv_cat["target"], 87.2)
+        self.assertEqual(lv_std["target"], 108.0)
+        self.assertGreaterEqual(lv_std["rr"], 1.25)
+        self.assertEqual(lv_cat["stop"], 106.4)
+        self.assertEqual(lv_cat["target"], 91.6)
         self.assertEqual(lv_cat["entry_zone"], [99.0, 101.0])
 
 

@@ -200,16 +200,22 @@ EXTRACT_PROMPT = (
     "Extract ONLY factual fields from each Indian exchange filing/announcement. "
     "Do NOT predict stock price direction or give trade advice; classify factual event polarity only. "
     "Never invent numbers, amounts, timelines, or counterparties not present in the input. "
+    "CRITICAL RULES for amount_cr:\n"
+    "- Set amount_cr ONLY to the direct order/contract/deal/imposed-penalty amount in Rs. crore.\n"
+    "- If the figure is a rated bank-facility/debt/CD/NCD credit-rating limit, share capital, or total revenue/mcap, set amount_kind='rated_debt' (or 'other') and amount_cr=null.\n"
+    "- If the notice is a show-cause / proposed / contested tax demand (not yet imposed), set is_proposed=true.\n"
     "Return ONLY a JSON list of objects with keys:\n"
     '{"id": str, "event_type": "order"|"regulatory"|"rating"|"guidance"|"mna"|"litigation"|"governance"|"corporate"|"other", '
     '"direction": "positive"|"negative"|"neutral", "amount_cr": number|null, '
-    '"timeline": str|null, "counterparty": str|null, '
+    '"amount_kind": "order"|"deal"|"penalty_imposed"|"penalty_proposed"|"rated_debt"|"other"|"none", '
+    '"is_proposed": true|false, "timeline": str|null, "counterparty": str|null, '
     '"guidance": "raised"|"cut"|"maintained"|"none", "material": true|false, '
     '"summary": "<=20 words plain English fact"}.\n\n'
 )
 
 _EVENT_TYPES = {"order", "regulatory", "rating", "guidance", "mna", "litigation", "governance", "corporate", "other"}
 _GUIDANCE_VALS = {"raised", "cut", "maintained", "none"}
+_AMT_KINDS = {"order", "deal", "penalty_imposed", "penalty_proposed", "rated_debt", "other", "none"}
 
 
 def _amount_in_src(val, src):
@@ -275,13 +281,13 @@ def _has_extractions(text, chunk):
 
 
 def extract_catalysts(items):
-    """Structured fact extractor ONLY (amount, timeline, counterparty, guidance). Never judges trade verdicts."""
+    """Structured fact extractor ONLY (amount, amount_kind, is_proposed, timeline, counterparty, guidance). Never judges trade verdicts."""
     if not enabled() or not items:
         return {}
     out, todo = {}, []
     for x in items:
         text = x["text"][:2500]
-        hit = _get(_key("extract_v1", text))
+        hit = _get(_key("extract_v2", text))
         if hit is not None:
             STATS["cached"] += 1
             out[x["id"]] = hit
@@ -312,6 +318,10 @@ def extract_catalysts(items):
             ev_type = str(row.get("event_type", "other")).strip().lower()
             direction = str(row.get("direction", "neutral")).strip().lower()
             guidance = str(row.get("guidance", "none")).strip().lower()
+            amt_kind = str(row.get("amount_kind", "none")).strip().lower()
+            is_proposed = row.get("is_proposed")
+            if isinstance(is_proposed, str):
+                is_proposed = is_proposed.strip().lower() == "true"
             material = row.get("material")
             if isinstance(material, str):
                 material = material.strip().lower() == "true"
@@ -320,10 +330,14 @@ def extract_catalysts(items):
                 amt = float(amt) if amt is not None else None
             except (TypeError, ValueError):
                 amt = None
+            if amt_kind == "rated_debt":
+                amt = None
             res = {
                 "event_type": ev_type if ev_type in _EVENT_TYPES else "other",
                 "direction": direction if direction in ("positive", "negative", "neutral") else "neutral",
                 "amount_cr": amt if _amount_in_src(amt, src) else None,
+                "amount_kind": amt_kind if amt_kind in _AMT_KINDS else "none",
+                "is_proposed": bool(is_proposed) if isinstance(is_proposed, bool) else False,
                 "timeline": row.get("timeline") if (not row.get("timeline") or _numbers_ok(str(row.get("timeline")), src)) else None,
                 "counterparty": row.get("counterparty") if (not row.get("counterparty") or _numbers_ok(str(row.get("counterparty")), src)) else None,
                 "guidance": guidance if guidance in _GUIDANCE_VALS else "none",
@@ -332,7 +346,7 @@ def extract_catalysts(items):
             }
             out[rid] = res
             if res["summary"]:
-                _put(_key("extract_v1", src), res)
+                _put(_key("extract_v2", src), res)
     return out
 
 

@@ -44,7 +44,7 @@
 
 ## What Remains Unproven / Honest Caveats
 
-- **No statistical proof of edge yet**: All per-engine OOS 95% confidence intervals straddle zero, and every engine that finished positive in OOS (`overnight_catalyst`, `results_pead`, `sector_laggard`) was negative in In-Sample (Jun–Oct). They are therefore marked **PROVISIONAL**, not confirmed `ENABLED`.
+- **No statistical proof of edge yet**: All per-engine OOS 95% confidence intervals straddle zero, and every `PROVISIONAL` engine (`results_pead`, `oi_quadrant`, `pullback_breakout`) was negative in IS or had a 95% CI crossing zero. Unbiased IS-selected (`+0.07%` net) and nested walk-forward (`+0.06%` net) portfolios are near flat after 15 bps costs.
 - **Sample & regime length**: Backtest spans one 6-month window (Jun–Dec 2026); multi-year bear and sideways regimes are untested.
 - **Historical catalyst coverage**: Backtest uses NSE announcement text without full historical PDF extraction or live LLM extraction.
 - **Live tracking required**: Every evening pick and 09:30 `ENTER`/`WAIT`/`DROP` decision is permanently logged in `data/track.json` so live confirmation quality and net expectancy can be verified before risking capital.

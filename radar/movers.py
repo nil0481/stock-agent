@@ -117,17 +117,19 @@ def _is_fresh_catalyst_under_60m(pick, now_dt: dt.datetime):
 def confirm_picks(job, evening_picks, live_quotes, live_oi_map, prev_bhav, now_dt: dt.datetime, ann_age_sec=None):
     """Evaluate picks at confirmation/scan time using shared `E.confirm_signal_rule`.
     Applies:
+    - Respects 08:45 overnight decisions: CANCEL -> DROP, DOWNGRADE-TO-WATCH -> WAIT (only KEEP/unflagged confirm)
     - WATCH-BIAS restriction on OOS-negative pre-results picks
     - Already moved >=4% downgrade to WAIT (unless fresh catalyst <60m old)
     - Over-budget 1-lot SL -> ENTER-WATCH
     """
+    active_for_live = [p for p in evening_picks if p.get("overnight_status") not in ("CANCEL", "DOWNGRADE-TO-WATCH")]
     fresh = check_freshness(
         now_dt,
-        live_quotes={p["sym"]: live_quotes.get(p["sym"]) for p in evening_picks if live_quotes.get(p["sym"])},
+        live_quotes={p["sym"]: live_quotes.get(p["sym"]) for p in active_for_live if live_quotes.get(p["sym"])},
         live_oi=live_oi_map,
         prev_bhav=prev_bhav,
         ann_age_sec=ann_age_sec,
-        require_live=True,
+        require_live=bool(active_for_live),
     )
     elapsed_min = max(15.0, (now_dt - dt.datetime.combine(now_dt.date(), dt.time(9, 15))).total_seconds() / 60.0)
     expected_vol_frac = min(1.0, max(0.03, elapsed_min / 375.0))
@@ -138,6 +140,25 @@ def confirm_picks(job, evening_picks, live_quotes, live_oi_map, prev_bhav, now_d
         s = p["sym"]
         row = dict(p)
         lot_size = p.get("lot_size") or ((prev_bhav or {}).get(s) or {}).get("lot") or 0
+        ov_status = p.get("overnight_status")
+        if ov_status == "CANCEL":
+            row.update(
+                action="DROP", stale=False, lot_size=lot_size,
+                entry_date=now_dt.date().isoformat(), entry_time=now_dt.strftime("%H:%M"),
+                confirm_reason=f"Overnight CANCEL (08:45): {p.get('overnight_reason') or 'cancelled overnight'}",
+                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
+            )
+            out.append(row)
+            continue
+        if ov_status == "DOWNGRADE-TO-WATCH":
+            row.update(
+                action="WAIT", stale=False, lot_size=lot_size,
+                entry_date=now_dt.date().isoformat(), entry_time=now_dt.strftime("%H:%M"),
+                confirm_reason=f"Overnight DOWNGRADE-TO-WATCH (08:45): {p.get('overnight_reason') or 'downgraded overnight'}",
+                confirm_time=now_dt.strftime("%Y-%m-%d %H:%M"),
+            )
+            out.append(row)
+            continue
         if fresh["stale"]:
             row.update(
                 action="WAIT", stale=True,
@@ -250,7 +271,168 @@ def _summarize_group(rows):
     }
 
 
+def evaluate_overnight_picks(
+    epicks,
+    recent_anns_by_sym,
+    global_ctx,
+    now_dt: dt.datetime,
+    mcap_rev_map=None,
+    llm_extractions=None,
+    upcoming_bm=None,
+):
+    """Evaluate prior 20:30 evening picks at 08:45 overnight update.
+    Returns list of updated pick dicts with `overnight_status` in
+    ('KEEP', 'DOWNGRADE-TO-WATCH', 'CANCEL'), `overnight_reason`, and `overnight_ann_flags`.
+    """
+    sp_chg = ((global_ctx or {}).get("sp500") or {}).get("chg")
+    ndq_chg = ((global_ctx or {}).get("nasdaq") or {}).get("chg")
+    crude_chg = ((global_ctx or {}).get("crude") or {}).get("chg")
+    usdinr_chg = ((global_ctx or {}).get("usdinr") or {}).get("chg")
+    gift_chg = ((global_ctx or {}).get("gift_nifty") or {}).get("chg")
+    us_vals = [x for x in (sp_chg, ndq_chg) if x is not None]
+
+    out = []
+    for p in epicks:
+        row = dict(p)
+        sym = p["sym"]
+        direction = p.get("direction") or "LONG"
+        ind = (p.get("industry") or "").lower()
+        mcap_cr, ann_rev_cr = (mcap_rev_map or {}).get(sym, (None, None))
+        anns = (recent_anns_by_sym or {}).get(sym) or []
+
+        status = "KEEP"
+        reasons = []
+        ann_flags = []
+
+        # 1. Overnight announcements (post 20:30 -> now)
+        for a in anns:
+            desc = (a.get("desc") or "").strip()
+            if A.is_routine(desc):
+                continue
+            raw_txt = (a.get("attchmntText") or "") + " " + (a.get("pdf_text") or "")
+            rl = (desc + " " + raw_txt).lower()
+            is_cr = A.is_credit_rating_filing(desc, raw_txt)
+            is_bad_cr = is_cr and any(
+                k in rl for k in ("downgrad", "outlook revised to negative", "rating watch negative", "default")
+            )
+            if is_cr and not is_bad_cr:
+                continue
+
+            ext = (llm_extractions or {}).get(f"{sym}|{a.get('an_dt')}") or {}
+            sent, strength, kw = A.classify(desc, a.get("attchmntText"), a.get("pdf_text", ""))
+            if is_bad_cr and sent != "neg":
+                sent, strength, kw = "neg", max(strength, 3), "rating_downgrade"
+
+            if ext.get("amount_kind") == "rated_debt" or is_cr:
+                amt = None
+            elif ext and ext.get("amount_cr") is not None:
+                amt = ext.get("amount_cr")
+            else:
+                amt = A.amount_cr(raw_txt)
+
+            is_prop = bool(ext.get("is_proposed")) or A.is_proposed_notice(desc, raw_txt)
+            eff_amt = (amt * 0.25) if (amt and is_prop) else amt
+            mat = A.materiality(eff_amt, mcap_cr, ann_rev_cr)
+            guidance_cut = ext.get("guidance") == "cut"
+            guidance_raised = ext.get("guidance") == "raised"
+            if guidance_cut:
+                sent = "neg"
+            elif guidance_raised and sent == "neutral":
+                sent = "pos"
+
+            amt_str = ""
+            if amt:
+                amt_str = f" Rs.{A.inr(amt, 0)}cr"
+                if mat.get("pct_mcap") is not None:
+                    amt_str += f" ({A.pct(mat['pct_mcap'], 1)} mcap)"
+
+            tag = "neg" if sent == "neg" else "pos" if sent == "pos" else "neutral"
+            ann_flags.append(f"{tag}: {desc[:55]}{amt_str}")
+
+            adverse = (direction == "LONG" and sent == "neg") or (direction == "SHORT" and sent == "pos")
+            if adverse:
+                severe = (
+                    mat.get("tier") in ("medium", "high")
+                    or kw in A.GOVERNANCE
+                    or strength >= 3
+                    or is_bad_cr
+                    or (direction == "LONG" and guidance_cut)
+                    or (direction == "SHORT" and guidance_raised)
+                )
+                if severe:
+                    status = "CANCEL"
+                    reasons.append(f"Adverse overnight filing: {desc[:55]}{amt_str}")
+                elif status != "CANCEL":
+                    status = "DOWNGRADE-TO-WATCH"
+                    reasons.append(f"Minor adverse overnight filing: {desc[:55]}{amt_str}")
+            elif sent != "neutral":
+                reasons.append(f"Supportive overnight filing: {desc[:50]}{amt_str}")
+
+        # 2. Global overnight shock / sector headwind
+        if status != "CANCEL":
+            if direction == "LONG":
+                if (us_vals and min(us_vals) <= -0.02) or (gift_chg is not None and gift_chg <= -0.015):
+                    status = "CANCEL"
+                    reasons.append(f"Overnight global risk-off ({(global_ctx or {}).get('summary_line', 'US/GIFT down')})")
+                elif (us_vals and min(us_vals) <= -0.01) or (gift_chg is not None and gift_chg <= -0.008):
+                    status = "DOWNGRADE-TO-WATCH"
+                    reasons.append("Overnight global headwind (US/GIFT weak)")
+                elif "technology" in ind or "it " in ind or "software" in ind:
+                    if ndq_chg is not None and ndq_chg <= -0.025:
+                        status = "CANCEL"
+                        reasons.append(f"Nasdaq selloff {A.pct(ndq_chg, 1)} vs IT LONG")
+                    elif ndq_chg is not None and ndq_chg <= -0.012:
+                        status = "DOWNGRADE-TO-WATCH"
+                        reasons.append(f"Nasdaq headwind {A.pct(ndq_chg, 1)} vs IT LONG")
+                elif any(k in ind for k in ("oil", "petro", "paint", "aviation", "chemical", "tyre")) and crude_chg is not None and crude_chg >= 0.04:
+                    status = "DOWNGRADE-TO-WATCH"
+                    reasons.append(f"Brent spike {A.pct(crude_chg, 1)} headwind")
+                elif any(k in ind for k in ("financial", "bank")) and usdinr_chg is not None and usdinr_chg >= 0.008:
+                    status = "DOWNGRADE-TO-WATCH"
+                    reasons.append(f"USDINR jump {A.pct(usdinr_chg, 1)} headwind")
+            else:  # SHORT
+                if (us_vals and max(us_vals) >= 0.02) or (gift_chg is not None and gift_chg >= 0.015):
+                    status = "CANCEL"
+                    reasons.append(f"Overnight global risk-on rally vs SHORT ({(global_ctx or {}).get('summary_line', 'US/GIFT up')})")
+                elif (us_vals and max(us_vals) >= 0.01) or (gift_chg is not None and gift_chg >= 0.008):
+                    status = "DOWNGRADE-TO-WATCH"
+                    reasons.append("Overnight global tailwind against SHORT")
+                elif ("technology" in ind or "it " in ind or "software" in ind) and ndq_chg is not None and ndq_chg >= 0.015:
+                    status = "DOWNGRADE-TO-WATCH"
+                    reasons.append(f"Nasdaq rally {A.pct(ndq_chg, 1)} against IT SHORT")
+
+        # 3. Gap risk check (results today on EXIT-BEFORE-RESULTS or GIFT gap > stop)
+        if status == "KEEP":
+            bm_d = (upcoming_bm or {}).get(sym)
+            if p.get("gap_risk_flag") == "EXIT-BEFORE-RESULTS" and bm_d == now_dt.date():
+                status = "DOWNGRADE-TO-WATCH"
+                reasons.append("Results today — gap-risk vs stop")
+        if gift_chg is not None and p.get("entry") and p.get("stop"):
+            stop_pct = abs(p["entry"] - p["stop"]) / p["entry"]
+            gap_against = (-gift_chg) if direction == "LONG" else gift_chg
+            if stop_pct > 0 and gap_against >= stop_pct:
+                status = "CANCEL"
+                reasons.append(f"GIFT Nifty implied gap ({A.pct(gift_chg, 1)}) exceeds stop ({A.pct(stop_pct, 1)})")
+
+        if not reasons:
+            reasons.append("No adverse overnight filing; global context neutral")
+
+        row["overnight_status"] = status
+        row["overnight_reason"] = "; ".join(reasons)
+        row["overnight_ann_flags"] = ann_flags
+        row["overnight_updated_at"] = now_dt.strftime("%Y-%m-%d %H:%M")
+        row["action"] = status
+        row["entry_date"] = now_dt.date().isoformat()
+        row["entry_time"] = now_dt.strftime("%H:%M")
+        row["confirm_time"] = now_dt.strftime("%Y-%m-%d %H:%M")
+        row["confirm_reason"] = row["overnight_reason"]
+        out.append(row)
+    return out
+
+
 def _slot_group_of(pick, default_slot):
+    if default_slot == "overnight":
+        return "overnight"
     eng = pick.get("engine") or ""
     if eng == "pre_results_anticipation":
         return "pre_results"

@@ -35,8 +35,10 @@ def now_ist():
 
 
 def slot_for(t: dt.time):
-    if t < dt.time(9, 15):
+    if t < dt.time(8, 30):
         return "evening"
+    if t < dt.time(9, 15):
+        return "overnight"
     if t < dt.time(10, 30):
         return "confirm"
     if t < dt.time(14, 30):
@@ -48,6 +50,7 @@ def slot_for(t: dt.time):
 
 SLOT_LABEL = {
     "evening": "20:30 Evening Scan",
+    "overnight": "08:45 Overnight Update",
     "confirm": "09:30 Confirmation",
     "intraday": "Manual Intraday Scan",
     "btst": "14:45 BTST Scan",
@@ -250,15 +253,64 @@ class Job:
         self.progress("Loading Nifty 50, announcements & brokerage RSS")
         nifty_bars = self.n.nifty_history(hist_start, self.today)
         anns_by_sym, ann_age_sec, ann_source = self._poll_announcements(fo, ann_start, in_mkt)
-        try:
-            brok_feed = self.n.brokerage_news(ttl=600 if in_mkt else 1800)
-        except Exception:
-            brok_feed = {"ok": False, "items": []}
-        brok_status = "ok" if brok_feed.get("ok") else "data-source-pending"
+
+        prev_ev = None
+        if movers.EVENING_FILE.exists():
+            try:
+                prev_ev = json.loads(movers.EVENING_FILE.read_text())
+            except Exception:
+                prev_ev = None
+
+        ov_since_dt = None
+        if slot == "overnight":
+            ov_since_dt = (
+                dt.datetime.combine(self.prev_trading_day(self.today), dt.time(20, 30))
+                if self.now.time() < dt.time(20, 30)
+                else dt.datetime.combine(self.today, dt.time(20, 30))
+            )
+            gen_txt = ((prev_ev or {}).get("generated_at") or "").replace(" IST", "").strip()
+            if gen_txt:
+                try:
+                    gdt = dt.datetime.strptime(gen_txt, "%Y-%m-%d %H:%M")
+                    if self.now - dt.timedelta(days=5) <= gdt <= self.now:
+                        ov_since_dt = min(ov_since_dt, gdt)
+                except ValueError:
+                    pass
+            try:
+                brok_feed = {"ok": False, "items": []}
+                brok_status = "skipped"
+            except Exception:
+                brok_feed = {"ok": False, "items": []}
+                brok_status = "skipped"
+        else:
+            try:
+                brok_feed = self.n.brokerage_news(ttl=600 if in_mkt else 1800)
+            except Exception:
+                brok_feed = {"ok": False, "items": []}
+            brok_status = "ok" if brok_feed.get("ok") else "data-source-pending"
 
         syms = sorted(fo)
         if os.getenv("RADAR_ONLY"):
             syms = [s for s in os.environ["RADAR_ONLY"].split(",") if s in fo]
+        if slot == "overnight":
+            ev_syms = set()
+            if prev_ev:
+                for p in (prev_ev.get("picks") or []):
+                    ev_syms.add(p["sym"])
+                for grp_rows in (prev_ev.get("by_group") or {}).values():
+                    for p in grp_rows:
+                        ev_syms.add(p["sym"])
+            ann_syms = {
+                s for s, alist in anns_by_sym.items()
+                if any(
+                    (w := parse_date(a.get("an_dt"))) is not None
+                    and ov_since_dt < w <= self.now
+                    and not A.is_routine(a.get("desc"))
+                    for a in alist
+                )
+            }
+            need_syms = ev_syms | ann_syms
+            syms = [s for s in syms if s in need_syms]
 
         stocks = {}
         for i, s in enumerate(syms):
@@ -306,20 +358,18 @@ class Job:
                 ]
 
         policy, oos_stats = load_oos_policy()
-        prev_ev = None
-        if movers.EVENING_FILE.exists():
-            try:
-                prev_ev = json.loads(movers.EVENING_FILE.read_text())
-            except Exception:
-                prev_ev = None
 
         live_quotes = {}
         live_oi_map = {}
         freshness = {"stale": False, "reasons": []}
         confirm_rows = []
+        overnight_rows = []
+        new_catalyst_watch = []
+        global_ctx = None
         scan_res = None
         intraday_rows = []
         no_picks_to_confirm = False
+        no_picks_to_update = False
 
         if slot == "evening":
             self.progress("Running 20:30 Evening Scan across 4 engines")
@@ -362,6 +412,128 @@ class Job:
                 "freshness": freshness,
             }
             A.atomic_write(movers.EVENING_FILE, json.dumps(ev_payload, indent=2, default=str))
+
+        elif slot == "overnight":
+            self.progress("Running 08:45 Overnight Update")
+            tracking_start = movers.get_tracking_start_date(self.today.isoformat(), persist_if_missing=False)
+            try:
+                global_ctx = self.n.global_overnight(ttl=600)
+            except Exception:
+                global_ctx = {"summary_line": "S&P n/a | Nasdaq n/a | Brent n/a | USDINR n/a | GIFT Nifty n/a", "ok_any": False}
+
+            epicks = []
+            if prev_ev:
+                if prev_ev.get("by_group"):
+                    seen_ev = set()
+                    for grp_rows in prev_ev["by_group"].values():
+                        for p in grp_rows:
+                            k = (p["sym"], p.get("engine"), p.get("direction"))
+                            if k not in seen_ev:
+                                seen_ev.add(k)
+                                epicks.append(p)
+                else:
+                    epicks = list(prev_ev.get("picks") or [])
+
+            recent_anns_by_sym = {}
+            for s, alist in anns_by_sym.items():
+                rec = []
+                for a in alist:
+                    w = parse_date(a.get("an_dt"))
+                    if w and ov_since_dt < w <= self.now:
+                        rec.append(a)
+                if rec:
+                    recent_anns_by_sym[s] = rec
+
+            # Compute mcap/rev map & extract overnight PDFs/LLM details for picked + recent non-routine symbols
+            mcap_rev_map = {}
+            for s, x in stocks.items():
+                bars = x.get("bars") or []
+                fils = [q for q in (x.get("filings") or []) if dt.datetime.fromisoformat(q["when"]) <= self.now]
+                qf = A.quarter_facts(fils[:6]) if fils else None
+                if bars and qf and qf.get("shares"):
+                    mcap_cr = qf["shares"] * bars[-1]["c"] / 1e7
+                    mcap_rev_map[s] = (mcap_cr, qf.get("annual_rev_cr"))
+
+            ov_stocks = {
+                s: {**(stocks.get(s) or {"sym": s, "name": fo.get(s, s), "bars": [], "filings": []}), "anns": recent_anns_by_sym[s]}
+                for s in recent_anns_by_sym
+            }
+            llm_exts = self._extract_recent_catalysts(ov_stocks, ov_since_dt) if ov_stocks else {}
+
+            # New overnight material announcements on NON-picked F&O stocks -> WATCH list only
+            picked_syms = {p["sym"] for p in epicks}
+            for s, rec in recent_anns_by_sym.items():
+                if s in picked_syms:
+                    continue
+                mcap_cr, ann_rev_cr = mcap_rev_map.get(s, (None, None))
+                for a in rec:
+                    desc = (a.get("desc") or "").strip()
+                    if A.is_routine(desc):
+                        continue
+                    raw_txt = (a.get("attchmntText") or "") + " " + (a.get("pdf_text") or "")
+                    if A.is_credit_rating_filing(desc, raw_txt) and not any(
+                        k in (desc + " " + raw_txt).lower()
+                        for k in ("downgrad", "outlook revised to negative", "rating watch negative", "default")
+                    ):
+                        continue
+                    ext = llm_exts.get(f"{s}|{a.get('an_dt')}") or {}
+                    sent, strength, kw = A.classify(desc, a.get("attchmntText"), a.get("pdf_text", ""))
+                    if sent == "neutral" and ext.get("guidance") not in ("raised", "cut"):
+                        continue
+                    if ext.get("guidance") == "cut":
+                        sent = "neg"
+                    elif ext.get("guidance") == "raised" and sent == "neutral":
+                        sent = "pos"
+                    amt = None if (ext.get("amount_kind") == "rated_debt" or A.is_credit_rating_filing(desc, raw_txt)) else (
+                        ext.get("amount_cr") if ext.get("amount_cr") is not None else A.amount_cr(raw_txt)
+                    )
+                    is_prop = bool(ext.get("is_proposed")) or A.is_proposed_notice(desc, raw_txt)
+                    eff_amt = (amt * 0.25) if (amt and is_prop) else amt
+                    mat = A.materiality(eff_amt, mcap_cr, ann_rev_cr)
+                    if mat["tier"] not in ("medium", "high") and ext.get("guidance") not in ("raised", "cut") and kw not in A.GOVERNANCE and strength < 2:
+                        continue
+                    bits = []
+                    if amt:
+                        bits.append(f"Rs.{A.inr(amt, 0)}cr")
+                    if mat.get("pct_mcap") is not None:
+                        bits.append(f"{A.pct(mat['pct_mcap'], 1)} mcap")
+                    if mat.get("pct_rev") is not None:
+                        bits.append(f"{A.pct(mat['pct_rev'], 1)} rev")
+                    new_catalyst_watch.append({
+                        "sym": s,
+                        "direction": "LONG" if sent == "pos" else "SHORT",
+                        "desc": desc,
+                        "catalyst": f"{desc[:65]}" + (f" ({', '.join(bits)})" if bits else ""),
+                        "amount_cr": amt,
+                        "pct_mcap": mat.get("pct_mcap"),
+                        "pct_rev": mat.get("pct_rev"),
+                        "tier": mat.get("tier"),
+                        "filed_at": a.get("an_dt"),
+                    })
+
+            if not epicks:
+                no_picks_to_update = True
+            else:
+                overnight_rows = movers.evaluate_overnight_picks(
+                    epicks, recent_anns_by_sym, global_ctx, self.now,
+                    mcap_rev_map=mcap_rev_map, llm_extractions=llm_exts, upcoming_bm=upcoming_bm,
+                )
+                _attach_engine_meta(overnight_rows, oos_stats, fo_bhav_today)
+                by_k = {(r["sym"], r.get("engine"), r.get("direction")): r for r in overnight_rows}
+                for container in [prev_ev.get("picks") or []] + list((prev_ev.get("by_group") or {}).values()):
+                    for item in container:
+                        upd = by_k.get((item["sym"], item.get("engine"), item.get("direction")))
+                        if upd:
+                            item["overnight_status"] = upd["overnight_status"]
+                            item["overnight_reason"] = upd["overnight_reason"]
+                            item["overnight_ann_flags"] = upd.get("overnight_ann_flags") or []
+                            item["overnight_updated_at"] = upd["overnight_updated_at"]
+                prev_ev["overnight_update"] = {
+                    "updated_at": self.now.strftime("%Y-%m-%d %H:%M IST"),
+                    "global": global_ctx,
+                    "new_catalyst_watch": new_catalyst_watch,
+                }
+                A.atomic_write(movers.EVENING_FILE, json.dumps(prev_ev, indent=2, default=str))
 
         elif slot == "confirm":
             self.progress("Running 09:30 Confirmation on prior 20:30 evening picks")
@@ -456,7 +628,11 @@ class Job:
         else:
             tracking_start = movers.get_tracking_start_date(self.today.isoformat(), persist_if_missing=False)
 
-        to_track = confirm_rows if slot == "confirm" else intraday_rows
+        to_track = (
+            confirm_rows if slot == "confirm"
+            else overnight_rows if slot == "overnight"
+            else intraday_rows
+        )
         self.progress("Updating permanent live tracker (by engine & slot)")
         tracker, track_summary = movers.track(
             self, to_track, live_quotes=live_quotes, nifty_bars=nifty_bars,
@@ -469,12 +645,15 @@ class Job:
         wait_drop = []
         active_src = (
             confirm_rows if slot == "confirm"
+            else overnight_rows if slot == "overnight"
             else intraday_rows if slot in ("intraday", "btst")
             else ([p for grp in (scan_res or {}).get("by_group", {}).values() for p in grp])
         )
         for p in active_src:
             act = p.get("action")
-            if slot in ("confirm", "intraday", "btst") and act in ("WAIT", "DROP"):
+            if slot == "overnight" and act in ("DOWNGRADE-TO-WATCH", "CANCEL"):
+                wait_drop.append(p)
+            elif slot in ("confirm", "intraday", "btst") and act in ("WAIT", "DROP"):
                 wait_drop.append(p)
             else:
                 grp = p.get("group") or E.ENGINE_GROUP.get(p.get("engine"), "daily_momentum")
@@ -488,7 +667,7 @@ class Job:
         abstain = (len(enter_picks) == 0) or freshness["stale"]
 
         for_session = (
-            (prev_ev or {}).get("for_session") if slot == "confirm"
+            (prev_ev or {}).get("for_session") if slot in ("confirm", "overnight")
             else f"intraday {self.today.isoformat()}" if slot in ("intraday", "btst")
             else self.next_trading_day(dt.date.fromisoformat(as_of_close) if as_of_close else self.today).isoformat()
         )
@@ -515,6 +694,10 @@ class Job:
                 "oi_bhav_date": as_of_close if fo_bhav_today else None,
             },
             "no_picks_to_confirm": no_picks_to_confirm,
+            "no_picks_to_update": no_picks_to_update,
+            "global_overnight": global_ctx,
+            "overnight_decisions": overnight_rows,
+            "new_catalyst_watch": new_catalyst_watch,
             "abstain": abstain,
             "by_group": by_group,
             "top5": enter_picks[:5],
@@ -598,6 +781,37 @@ def telegram_text(r):
     fr = r.get("freshness") or {}
     if fr.get("stale"):
         L.append(f"\n⚠️ <b>STALE DATA</b>: {esc('; '.join(fr.get('reasons') or ['stale']))}\nNo ENTER signals emitted.")
+
+    if slot == "overnight":
+        g_line = ((r.get("global_overnight") or {}).get("summary_line")
+                  or "S&P n/a | Nasdaq n/a | Brent n/a | USDINR n/a | GIFT Nifty n/a")
+        L.append(f"\n🌍 <b>Global</b>: {esc(g_line)}")
+        if r.get("no_picks_to_update"):
+            L.append("\nℹ️ <b>NO PICKS TO UPDATE</b>\nNo pending picks from prior 20:30 evening scan.")
+        else:
+            ov_rows = r.get("overnight_decisions") or []
+            if not ov_rows:
+                L.append("\nℹ️ <b>NO PICKS TO UPDATE</b>")
+            else:
+                L.append("\n📋 <b>Evening Picks Overnight Check</b>")
+                st_emoji = {"KEEP": "✅ KEEP", "DOWNGRADE-TO-WATCH": "⚠️ DOWNGRADE-TO-WATCH", "CANCEL": "❌ CANCEL"}
+                for p in ov_rows:
+                    de = "🟢" if p.get("direction") == "LONG" else "🔴"
+                    se = st_emoji.get(p.get("overnight_status"), esc(p.get("overnight_status")))
+                    L.append(
+                        f"{se} · {de} <b>{esc(p['sym'])} {esc(p['direction'])}</b> (<code>{esc(p['engine'])}</code>)\n"
+                        f"↳ {esc(p.get('overnight_reason', ''))}"
+                    )
+                    for fl in (p.get("overnight_ann_flags") or [])[:2]:
+                        L.append(f"  📰 {esc(fl)}")
+        ncw = r.get("new_catalyst_watch") or []
+        if ncw:
+            L.append("\n🔎 <b>New Overnight Catalyst WATCH</b>")
+            for w in ncw[:6]:
+                de = "🟢" if w.get("direction") == "LONG" else "🔴"
+                L.append(f"• {de} <b>{esc(w['sym'])} {esc(w['direction'])}</b> — {esc(w['catalyst'][:95])}")
+        L.append(f"\n🔗 {url}")
+        return "\n".join(L)
 
     if slot == "confirm" and r.get("no_picks_to_confirm"):
         L.append("\nℹ️ <b>NO PICKS TO CONFIRM</b>\nNo pending picks from prior 20:30 evening scan.")

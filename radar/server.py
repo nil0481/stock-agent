@@ -20,7 +20,7 @@ import job
 
 PORT = int(os.getenv("PORT", "8379"))
 HOST = os.getenv("HOST", "127.0.0.1")
-RUN_AT = os.getenv("DAILY_RUN_IST", "09:30,14:45,20:30")
+RUN_AT = os.getenv("DAILY_RUN_IST", "08:45,09:30,14:45,20:30")
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 MAX_START_DELAY_SEC = 15 * 60
 MAX_AUTO_JOB_SEC = 45 * 60

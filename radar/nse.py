@@ -893,5 +893,75 @@ def _brokerage_news(self, ttl=900):
     return out
 
 
+def _fetch_yahoo_quote(ticker, label):
+    """Fetch latest price and daily change from Yahoo Finance chart API; returns n/a dict on failure."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(ticker)}?range=5d&interval=1d"
+    try:
+        try:
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=8)
+        except requests.exceptions.ProxyError:
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=8, proxies={"http": None, "https": None})
+        r.raise_for_status()
+        res = (r.json().get("chart") or {}).get("result") or []
+        if not res:
+            return {"label": label, "price": None, "prev": None, "chg": None, "display": f"{label} n/a", "ok": False}
+        meta = res[0].get("meta") or {}
+        quote = ((res[0].get("indicators") or {}).get("quote") or [{}])[0]
+        closes = [c for c in (quote.get("close") or []) if c is not None]
+        price = meta.get("regularMarketPrice")
+        if price is None and closes:
+            price = closes[-1]
+        prev = None
+        if len(closes) >= 2:
+            prev = closes[-2] if (price is None or abs(price - closes[-1]) < 1e-6) else closes[-1]
+        if prev is None:
+            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+        chg = ((price / prev) - 1.0) if (price is not None and prev) else None
+        return {"label": label, "price": price, "prev": prev, "chg": chg, "ok": price is not None}
+    except Exception:
+        return {"label": label, "price": None, "prev": None, "chg": None, "display": f"{label} n/a", "ok": False}
+
+
+def _global_overnight(self, ttl=600):
+    """Fetch overnight global market context (US indices, Brent crude, USDINR, GIFT Nifty).
+    Never fabricates values; unavailable feeds are cleanly marked 'n/a'.
+    """
+    key = "global_overnight_v1"
+    v = self._cache_get(key, ttl)
+    if v is not None:
+        return v
+
+    specs = [
+        ("sp500", "^GSPC", "S&P", False),
+        ("nasdaq", "^IXIC", "Nasdaq", False),
+        ("crude", "BZ=F", "Brent", True),
+        ("usdinr", "INR=X", "USDINR", True),
+    ]
+    out = {}
+    ok_any = False
+    for k, ticker, label, show_px in specs:
+        row = _fetch_yahoo_quote(ticker, label)
+        if row["ok"]:
+            ok_any = True
+            chg_txt = f"{row['chg'] * 100:+.1f}%" if row["chg"] is not None else "n/a"
+            if show_px:
+                pfx = "$" if k == "crude" else ""
+                row["display"] = f"{label} {pfx}{row['price']:.2f} ({chg_txt})"
+            else:
+                row["display"] = f"{label} {chg_txt}"
+        else:
+            row["display"] = f"{label} n/a"
+        out[k] = row
+
+    # No reliable unauthenticated free JSON feed for GIFT Nifty; keep honest n/a unless sourced cleanly
+    out["gift_nifty"] = {"label": "GIFT Nifty", "price": None, "prev": None, "chg": None, "display": "GIFT Nifty n/a", "ok": False}
+    out["summary_line"] = " | ".join(out[k]["display"] for k in ("sp500", "nasdaq", "crude", "usdinr", "gift_nifty"))
+    out["ok_any"] = ok_any
+    if ok_any:
+        self._cache_put(key, out)
+    return out
+
+
 NSE.news_10d = _news_10d
 NSE.brokerage_news = _brokerage_news
+NSE.global_overnight = _global_overnight

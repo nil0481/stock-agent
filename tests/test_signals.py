@@ -109,7 +109,8 @@ class SignalAndGuardTests(unittest.TestCase):
         self.assertIn("overnight_catalyst: 2 closed", txt)
 
     def test_slot_for_matches_two_stage_schedule(self):
-        self.assertEqual(job.slot_for(dt.time(8, 45)), "evening")
+        self.assertEqual(job.slot_for(dt.time(8, 29)), "evening")
+        self.assertEqual(job.slot_for(dt.time(8, 45)), "overnight")
         self.assertEqual(job.slot_for(dt.time(9, 30)), "confirm")
         self.assertEqual(job.slot_for(dt.time(12, 30)), "intraday")
         self.assertEqual(job.slot_for(dt.time(14, 45)), "btst")

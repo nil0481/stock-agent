@@ -12,9 +12,12 @@ Four-engine momentum scanner for **NSE F&O-enabled stocks only** (2–4 session 
 ## Daily Workflow (IST, Mon–Fri)
 
 - **`20:30` Evening Scan (`evening`)**: Scans all F&O stocks across the 4 engine groups; saves `data/evening_picks.json`.
-- **`09:30` Confirmation (`confirm`, 09:15–10:30)**: Strictly confirms prior `20:30` picks (`NO PICKS TO CONFIRM` if none). Requires open + VWAP + (`vol_pace >= 1.1x` or clean OI `>= 3%`). Over-budget 1-lot SL (`> RISK_PER_TRADE_RS`) is flagged **`ENTER-WATCH`**; already moved `>=4%` in trade direction is downgraded to **`WAIT`** (unless catalyst `<60 min` old).
+- **`08:45` Overnight Update (`overnight`, 08:30–09:14)**: Re-checks prior `20:30` picks against post-20:30 filings and overnight global context (US close, Brent, USDINR, GIFT Nifty if reachable else `n/a`), outputting `KEEP` / `DOWNGRADE-TO-WATCH` / `CANCEL` plus a separate `New Overnight Catalyst WATCH` list (`NO PICKS TO UPDATE` if none).
+- **`09:30` Confirmation (`confirm`, 09:15–10:30)**: Strictly confirms `KEEP` picks from prior `20:30` (`NO PICKS TO CONFIRM` if none; `08:45` `CANCEL` picks emit as `DROP` with overnight reason, `DOWNGRADE-TO-WATCH` as `WAIT`). Requires open + VWAP + (`vol_pace >= 1.1x` or clean OI `>= 3%`). Over-budget 1-lot SL (`> RISK_PER_TRADE_RS`) is flagged **`ENTER-WATCH`**; already moved `>=4%` in trade direction is downgraded to **`WAIT`** (unless catalyst `<60 min` old).
 - **Manual Midday Refresh (`10:30–14:30`)**: Labeled `Manual Intraday Scan HH:MM` and tracked separately in the `intraday` tracker.
 - **`14:45` BTST Scan (`btst`, 14:30–16:00)**.
+
+Default scheduler slots: `DAILY_RUN_IST=08:45,09:30,14:45,20:30`.
 
 ## Commands & Environment Variables
 

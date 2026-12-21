@@ -95,6 +95,7 @@ class SignalAndGuardTests(unittest.TestCase):
         self.assertIn("Target: 4,160.00", txt)
         self.assertIn("3d", txt)
         self.assertIn("P=62% (exp +1.80%)", txt)
+        self.assertNotIn("Inv:", txt)
         self.assertIn("Yesterday's Scorecard", txt)
         self.assertIn("Pre-Results WATCH (no BUY)", txt)
 

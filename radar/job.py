@@ -499,7 +499,6 @@ def format_pick_line(p):
         f"📰 {esc(p['catalyst'])}",
         f"📍 Entry: {ez_txt}  |  🛑 Stop: {A.inr(p.get('stop'), 2)}  |  🎯 Target: {A.inr(p.get('target'), 2)}",
         f"⏱️ {p.get('horizon', 3)}d  |  📈 P={pm} (exp {em})",
-        f"⚠️ Inv: {esc(p.get('invalidation', ''))}",
     ]
     if p.get("confirm_reason"):
         lines.append(f"↳ {esc(p['confirm_reason'])}")

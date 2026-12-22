@@ -126,11 +126,13 @@ def _attach_engine_meta(picks, oos_stats, fo_bhav_today=None):
 
 
 class Job:
-    def __init__(self, progress=None):
+    def __init__(self, progress=None, slot_override=None, late_run=False):
         self.n = NSE(DATA / "cache")
         self.progress = progress or (lambda msg: print(msg, flush=True))
         self.now = now_ist()
         self.today = self.now.date()
+        self.slot_override = slot_override
+        self.late_run = bool(late_run)
         self.notes = []
         self.stocks = {}
         self.ind_of = {}
@@ -227,7 +229,8 @@ class Job:
         llm.reset_stats()
         self.trading_days()
         in_mkt = dt.time(9, 15) <= self.now.time() <= dt.time(15, 30) and self.now.weekday() < 5
-        slot = os.getenv("RADAR_SLOT") or slot_for(self.now.time())
+        slot = self.slot_override or os.getenv("RADAR_SLOT") or slot_for(self.now.time())
+        late_run = self.late_run or os.getenv("RADAR_LATE_RUN") == "1"
 
         self.progress("Loading F&O universe & industries")
         fo = self.n.fo_symbols()
@@ -360,6 +363,7 @@ class Job:
         policy, oos_stats = load_oos_policy()
 
         live_quotes = {}
+        quote_errors = []
         live_oi_map = {}
         freshness = {"stale": False, "reasons": []}
         confirm_rows = []
@@ -370,6 +374,15 @@ class Job:
         intraday_rows = []
         no_picks_to_confirm = False
         no_picks_to_update = False
+
+        expected_prev_close = self.prev_trading_day(self.today).isoformat()
+        ev_valid_for_today = bool(
+            prev_ev and (
+                prev_ev.get("for_session") == self.today.isoformat()
+                or prev_ev.get("as_of_close") == expected_prev_close
+            )
+        )
+        evening_scan_missed = bool(slot in ("overnight", "confirm") and not ev_valid_for_today)
 
         if slot == "evening":
             self.progress("Running 20:30 Evening Scan across 4 engines")
@@ -398,12 +411,24 @@ class Job:
             _attach_engine_meta(scan_res["picks"], oos_stats, fo_bhav_today)
             self.notes.extend(scan_res.get("disagreements") or [])
             target_session = self.next_trading_day(dt.date.fromisoformat(as_of_close) if as_of_close else self.today)
+            cdiag = scan_res.get("catalyst_diag") or {}
+            no_trade_reasons = {}
+            for gk, gname in (("pre_results", "Pre-Results"), ("brokerage", "Brokerage"), ("catalyst", "Catalyst"), ("daily_momentum", "Daily Momentum")):
+                if scan_res["by_group"].get(gk):
+                    continue
+                if gk == "brokerage" and brok_status == "data-source-pending":
+                    no_trade_reasons[gname] = "brokerage RSS unavailable"
+                elif gk == "catalyst":
+                    no_trade_reasons[gname] = f"{cdiag.get('announcements_seen', 0)} filings seen, 0 passed materiality"
+                else:
+                    no_trade_reasons[gname] = "0 candidates passed filter/OOS policy"
             ev_payload = {
                 "generated_at": self.now.strftime("%Y-%m-%d %H:%M IST"),
                 "as_of_close": as_of_close,
                 "for_session": target_session.isoformat(),
                 "by_group": scan_res["by_group"],
                 "picks": scan_res["picks"],
+                "no_trade_reasons": no_trade_reasons,
                 "catalyst_watch": scan_res["catalyst_watch"],
                 "catalyst_diag": scan_res["catalyst_diag"],
                 "top_movers_board": scan_res["top_movers_board"],
@@ -546,25 +571,16 @@ class Job:
                 else:
                     epicks = list(prev_ev.get("picks") or [])
             if epicks:
-                if self.n.upstox:
-                    try:
-                        live_quotes = self.n.upstox.bulk_quotes([p["sym"] for p in epicks], ttl=60)
-                    except Exception:
-                        live_quotes = {}
-                else:
-                    for p in epicks:
-                        try:
-                            q = self.n.live_quote(p["sym"], ttl=60)
-                            if q:
-                                live_quotes[p["sym"]] = q
-                        except Exception:
-                            pass
+                live_quotes, quote_errors = self.n.fetch_live_quotes([p["sym"] for p in epicks], ttl=60)
+                if quote_errors:
+                    self.notes.extend(quote_errors)
                 try:
                     live_oi_map = self.n.live_oi_spurts(ttl=60) or {}
                 except Exception:
                     live_oi_map = {}
                 confirm_rows, freshness = movers.confirm_picks(
-                    self, epicks, live_quotes, live_oi_map, fo_bhav_today, self.now, ann_age_sec=ann_age_sec
+                    self, epicks, live_quotes, live_oi_map, fo_bhav_today, self.now,
+                    ann_age_sec=ann_age_sec, quote_errors=quote_errors,
                 )
                 _attach_engine_meta(confirm_rows, oos_stats, fo_bhav_today)
             else:
@@ -577,11 +593,9 @@ class Job:
             tracking_start = movers.get_tracking_start_date(self.today.isoformat(), persist_if_missing=False)
             lbl = "14:45 BTST Scan" if slot == "btst" else f"Manual Intraday Scan {self.now:%H:%M}"
             self.progress(f"Running {lbl}")
-            if self.n.upstox:
-                try:
-                    live_quotes = self.n.upstox.bulk_quotes(list(stocks.keys()), ttl=60)
-                except Exception:
-                    live_quotes = {}
+            live_quotes, quote_errors = self.n.fetch_live_quotes(list(stocks.keys()), ttl=60)
+            if quote_errors:
+                self.notes.extend(quote_errors)
             try:
                 live_oi_map = self.n.live_oi_spurts(ttl=60) or {}
             except Exception:
@@ -589,6 +603,7 @@ class Job:
             freshness = movers.check_freshness(
                 self.now, live_quotes=live_quotes, live_oi=live_oi_map,
                 prev_bhav=fo_bhav_today, ann_age_sec=ann_age_sec, require_live=in_mkt,
+                quote_errors=quote_errors,
             )
             if not freshness["stale"]:
                 last_close_dt = dt.datetime.combine(
@@ -672,11 +687,17 @@ class Job:
             else self.next_trading_day(dt.date.fromisoformat(as_of_close) if as_of_close else self.today).isoformat()
         )
         slot_label = f"Manual Intraday Scan {self.now:%H:%M}" if slot == "intraday" else SLOT_LABEL.get(slot, slot)
+        if late_run:
+            slot_label = f"late run {self.now:%H:%M} · {slot_label}"
+        q_sources = sorted({q.get("source") for q in (live_quotes or {}).values() if q and q.get("source")})
+        price_src = ",".join(q_sources) if q_sources else ("upstox" if self.n.upstox else "nse")
 
         result = {
             "generated_at": self.now.strftime("%Y-%m-%d %H:%M IST"),
             "slot": slot,
             "slot_label": slot_label,
+            "late_run": late_run,
+            "evening_scan_missed": evening_scan_missed,
             "paper_trade": os.getenv("PAPER_TRADE", "0") == "1",
             "cost_bps": float(os.getenv("FUTURES_COST_BPS", "15")),
             "risk_budget_rs": movers.risk_budget_rs(),
@@ -690,11 +711,13 @@ class Job:
                 **freshness,
                 "ann_age_sec": round(ann_age_sec, 1),
                 "ann_source": ann_source,
-                "price_source": "upstox" if self.n.upstox else "nse",
+                "price_source": price_src,
+                "quote_errors": quote_errors,
                 "oi_bhav_date": as_of_close if fo_bhav_today else None,
             },
             "no_picks_to_confirm": no_picks_to_confirm,
             "no_picks_to_update": no_picks_to_update,
+            "no_trade_reasons": (prev_ev or {}).get("no_trade_reasons") or ({} if not scan_res else None),
             "global_overnight": global_ctx,
             "overnight_decisions": overnight_rows,
             "new_catalyst_watch": new_catalyst_watch,
@@ -793,6 +816,8 @@ def _header_slot_and_date(r):
         "intraday": f"Intraday {time_part}".strip() if time_part else "Intraday",
     }
     hdr_slot = slot_map.get(slot, r.get("slot_label") or slot)
+    if r.get("late_run") and time_part:
+        hdr_slot = f"late run {time_part} ({hdr_slot})"
     return f"{hdr_slot} · {date_part}".strip(" ·")
 
 
@@ -878,8 +903,10 @@ def telegram_text(r):
     if slot == "overnight":
         L.append(f"🌍 Global: {esc(_compact_global_line(r.get('global_overnight')))}")
         ov_rows = r.get("overnight_decisions") or []
-        if r.get("no_picks_to_update") or not ov_rows:
-            L.append("ℹ️ NO PICKS TO UPDATE")
+        if r.get("evening_scan_missed"):
+            L.append("⚠️ EVENING SCAN MISSED — NO PICKS TO UPDATE")
+        elif r.get("no_picks_to_update") or not ov_rows:
+            L.append("ℹ️ NO PICKS TO UPDATE (20:30 ran: NO TRADE)")
         else:
             st_lbl = {"KEEP": "✅ KEEP", "DOWNGRADE-TO-WATCH": "⚠️ WATCH", "CANCEL": "❌ CANCEL"}
             for p in ov_rows:
@@ -902,7 +929,10 @@ def telegram_text(r):
         return "\n".join(L)
 
     if slot == "confirm" and r.get("no_picks_to_confirm"):
-        L.append("ℹ️ NO PICKS TO CONFIRM (no prior 20:30 picks)")
+        if r.get("evening_scan_missed"):
+            L.append("⚠️ EVENING SCAN MISSED — NO PICKS TO CONFIRM")
+        else:
+            L.append("ℹ️ NO PICKS TO CONFIRM (20:30 ran: NO TRADE)")
     else:
         bg = r.get("by_group") or {}
         plain_enter, enter_watch, watch_bias = [], [], []
@@ -977,8 +1007,27 @@ def telegram_text(r):
     return "\n".join(L)
 
 
-def main(send=False, progress=None):
-    r = Job(progress).run()
+def send_error_alert(trigger, exc):
+    """Send Telegram crash alert instead of failing silently."""
+    url = os.getenv("DASHBOARD_URL", "http://localhost:8379")
+    msg = (
+        f"🚨 <b>F&amp;O Radar FAILED</b> · {esc(trigger)}\n"
+        f"{esc(exc.__class__.__name__)}: {esc(str(exc)[:220])}\n"
+        f'🔗 <a href="{esc(url)}">Dashboard</a>'
+    )
+    try:
+        return telegram.send(msg)
+    except Exception as te:
+        return [f"alert-error: {te.__class__.__name__}"]
+
+
+def main(send=False, progress=None, slot_override=None, late_run=False):
+    try:
+        r = Job(progress, slot_override=slot_override, late_run=late_run).run()
+    except Exception as e:
+        if send:
+            send_error_alert(slot_override or slot_for(now_ist().time()), e)
+        raise
     if send:
         try:
             st_ = telegram.send(telegram_text(r))

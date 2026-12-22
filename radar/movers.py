@@ -68,7 +68,15 @@ def compute_sizing(lot_size, entry, stop, risk_budget=None, half_risk=False):
     }
 
 
-def check_freshness(now_dt: dt.datetime, live_quotes=None, live_oi=None, prev_bhav=None, ann_age_sec=None, require_live=False):
+def check_freshness(
+    now_dt: dt.datetime,
+    live_quotes=None,
+    live_oi=None,
+    prev_bhav=None,
+    ann_age_sec=None,
+    require_live=False,
+    quote_errors=None,
+):
     reasons = []
     in_mkt = dt.time(9, 15) <= now_dt.time() <= dt.time(15, 30) and now_dt.weekday() < 5
     if prev_bhav is not None and len(prev_bhav) == 0:
@@ -76,10 +84,13 @@ def check_freshness(now_dt: dt.datetime, live_quotes=None, live_oi=None, prev_bh
     if ann_age_sec is not None and in_mkt and ann_age_sec > STALE_MAX_SEC:
         reasons.append(f"announcements cache stale ({int(ann_age_sec // 60)}m > 30m)")
 
-    if require_live or in_mkt:
+    if require_live:
         now_epoch = time.time()
         if not live_quotes:
-            reasons.append("live quotes unavailable")
+            if quote_errors:
+                reasons.append("live quotes unavailable (" + "; ".join(quote_errors) + ")")
+            else:
+                reasons.append("live quotes unavailable")
         else:
             ages = []
             for q in live_quotes.values():
@@ -114,7 +125,10 @@ def _is_fresh_catalyst_under_60m(pick, now_dt: dt.datetime):
         return False
 
 
-def confirm_picks(job, evening_picks, live_quotes, live_oi_map, prev_bhav, now_dt: dt.datetime, ann_age_sec=None):
+def confirm_picks(
+    job, evening_picks, live_quotes, live_oi_map, prev_bhav, now_dt: dt.datetime,
+    ann_age_sec=None, quote_errors=None,
+):
     """Evaluate picks at confirmation/scan time using shared `E.confirm_signal_rule`.
     Applies:
     - Respects 08:45 overnight decisions: CANCEL -> DROP, DOWNGRADE-TO-WATCH -> WAIT (only KEEP/unflagged confirm)
@@ -130,6 +144,7 @@ def confirm_picks(job, evening_picks, live_quotes, live_oi_map, prev_bhav, now_d
         prev_bhav=prev_bhav,
         ann_age_sec=ann_age_sec,
         require_live=bool(active_for_live),
+        quote_errors=quote_errors,
     )
     elapsed_min = max(15.0, (now_dt - dt.datetime.combine(now_dt.date(), dt.time(9, 15))).total_seconds() / 60.0)
     expected_vol_frac = min(1.0, max(0.03, elapsed_min / 375.0))

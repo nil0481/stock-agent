@@ -487,16 +487,8 @@ def _ensure_universe(self):
             pass
 
 
-def _live_quote(self, symbol, ttl=60):
-    """Live/last quote from Upstox (bulk-cached) when enabled, else NSE NextApi."""
-    if self.upstox:
-        _ensure_universe(self)
-        try:
-            q = self.upstox.live_quote(symbol, ttl=ttl)
-            if q:
-                return q
-        except Exception:
-            pass
+def _live_quote_nse(self, symbol, ttl=60):
+    """Live/last quote strictly from NSE NextApi (used directly or as fallback when Upstox fails)."""
     url = ("https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolData"
            "&marketType=N&series=EQ&symbol=" + requests.utils.quote(symbol))
     j = self.get_json(url, ttl, allow_stale=False)
@@ -516,6 +508,69 @@ def _live_quote(self, symbol, ttl=60):
             "fetched_at": time.time(), "source": "nse"}
 
 
+def _short_http_err(prefix, exc):
+    resp = getattr(exc, "response", None)
+    code = getattr(resp, "status_code", None)
+    if code == 401:
+        return f"{prefix} HTTP 401 (token expired)"
+    if code:
+        return f"{prefix} HTTP {code}"
+    return f"{prefix} {exc.__class__.__name__}: {str(exc)[:60]}"
+
+
+def _fetch_live_quotes(self, symbols, ttl=60):
+    """Fetch live equity quotes with Upstox primary and NSE NextApi fallback.
+    Returns `(quotes_dict, error_reasons_list)`.
+    """
+    syms = sorted(set(symbols or []))
+    if not syms:
+        return {}, []
+    quotes = {}
+    errors = []
+    if self.upstox and self.upstox.enabled():
+        _ensure_universe(self)
+        try:
+            quotes = dict(self.upstox.bulk_quotes(syms, ttl=ttl) or {})
+            if not quotes:
+                errors.append("Upstox empty quotes")
+        except Exception as e:
+            errors.append(_short_http_err("Upstox", e))
+            quotes = {}
+    elif self.upstox:
+        errors.append("Upstox token empty")
+
+    missing = [s for s in syms if not (quotes.get(s) or {}).get("last")]
+    if missing:
+        nse_err = None
+        for s in missing:
+            try:
+                q = _live_quote_nse(self, s, ttl=ttl)
+                if q and q.get("last"):
+                    quotes[s] = q
+            except Exception as e:
+                nse_err = _short_http_err("NSE", e)
+                if "403" in str(e) or self._403_streak >= 2:
+                    break
+        if nse_err and len(quotes) < len(syms):
+            errors.append(nse_err)
+    return quotes, ([] if quotes else errors)
+
+
+def _live_quote(self, symbol, ttl=60):
+    """Live/last quote from Upstox (bulk-cached) when enabled, else NSE NextApi."""
+    if self.upstox:
+        _ensure_universe(self)
+        try:
+            q = self.upstox.live_quote(symbol, ttl=ttl)
+            if q:
+                return q
+        except Exception:
+            pass
+    return _live_quote_nse(self, symbol, ttl=ttl)
+
+
+NSE.live_quote_nse = _live_quote_nse
+NSE.fetch_live_quotes = _fetch_live_quotes
 NSE.live_quote = _live_quote
 
 
@@ -894,8 +949,9 @@ def _brokerage_news(self, ttl=900):
 
 
 def _fetch_yahoo_quote(ticker, label):
-    """Fetch latest price and daily change from Yahoo Finance chart API; returns n/a dict on failure."""
+    """Fetch latest price, daily change, and as-of date from Yahoo Finance chart API; returns n/a dict on failure/stale."""
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(ticker)}?range=5d&interval=1d"
+    na = {"label": label, "price": None, "prev": None, "chg": None, "as_of": None, "display": f"{label} n/a", "ok": False}
     try:
         try:
             r = requests.get(url, headers={"User-Agent": UA}, timeout=8)
@@ -904,29 +960,66 @@ def _fetch_yahoo_quote(ticker, label):
         r.raise_for_status()
         res = (r.json().get("chart") or {}).get("result") or []
         if not res:
-            return {"label": label, "price": None, "prev": None, "chg": None, "display": f"{label} n/a", "ok": False}
+            return na
         meta = res[0].get("meta") or {}
+        ts_list = res[0].get("timestamp") or []
         quote = ((res[0].get("indicators") or {}).get("quote") or [{}])[0]
-        closes = [c for c in (quote.get("close") or []) if c is not None]
+        closes_raw = quote.get("close") or []
+        ist_tz = dt.timezone(dt.timedelta(hours=5, minutes=30))
+        today_ist = dt.datetime.now(ist_tz).date()
+        valid_bars = []
+        for idx, c in enumerate(closes_raw):
+            if c is None:
+                continue
+            d_bar = None
+            if idx < len(ts_list) and ts_list[idx] is not None:
+                try:
+                    d_bar = dt.datetime.fromtimestamp(ts_list[idx], ist_tz).date()
+                except Exception:
+                    d_bar = None
+            valid_bars.append((d_bar, float(c)))
+
         price = meta.get("regularMarketPrice")
-        if price is None and closes:
-            price = closes[-1]
+        mkt_date = None
+        if meta.get("regularMarketTime") is not None:
+            try:
+                mkt_date = dt.datetime.fromtimestamp(meta["regularMarketTime"], ist_tz).date()
+            except Exception:
+                mkt_date = None
+        if mkt_date is None and valid_bars:
+            mkt_date = valid_bars[-1][0]
+        if price is None and valid_bars:
+            price = valid_bars[-1][1]
+        if price is None:
+            return na
+
+        # Stale guard: if latest timestamp is > 4 days old, treat as stale (n/a)
+        if mkt_date and (today_ist - mkt_date).days > 4:
+            return na
+
         prev = None
-        if len(closes) >= 2:
-            prev = closes[-2] if (price is None or abs(price - closes[-1]) < 1e-6) else closes[-1]
+        if len(valid_bars) >= 2:
+            last_d, last_c = valid_bars[-1]
+            same_day = (mkt_date is not None and last_d is not None and mkt_date == last_d)
+            near_close = (last_c > 0 and abs(float(price) - last_c) / last_c < 0.002)
+            prev = valid_bars[-2][1] if (same_day or near_close) else last_c
         if prev is None:
             prev = meta.get("chartPreviousClose") or meta.get("previousClose")
-        chg = ((price / prev) - 1.0) if (price is not None and prev) else None
-        return {"label": label, "price": price, "prev": prev, "chg": chg, "ok": price is not None}
+        chg = ((float(price) / float(prev)) - 1.0) if (prev and float(prev) > 0) else None
+        if chg is not None and abs(chg) < 0.0005:
+            chg = 0.0
+        as_of_s = mkt_date.strftime("%d %b").lstrip("0") if mkt_date else None
+        return {"label": label, "price": float(price), "prev": float(prev) if prev else None,
+                "chg": chg, "as_of": as_of_s, "ok": True}
     except Exception:
-        return {"label": label, "price": None, "prev": None, "chg": None, "display": f"{label} n/a", "ok": False}
+        return na
 
 
 def _global_overnight(self, ttl=600):
     """Fetch overnight global market context (US indices, Brent crude, USDINR, GIFT Nifty).
-    Never fabricates values; unavailable feeds are cleanly marked 'n/a'.
+    Never fabricates values; unavailable or stale feeds are cleanly marked 'n/a'.
     """
-    key = "global_overnight_v1"
+    key = "global_overnight_v2"
     v = self._cache_get(key, ttl)
     if v is not None:
         return v
@@ -944,17 +1037,18 @@ def _global_overnight(self, ttl=600):
         if row["ok"]:
             ok_any = True
             chg_txt = f"{row['chg'] * 100:+.1f}%" if row["chg"] is not None else "n/a"
+            as_of_sfx = f" ({row['as_of']})" if (not show_px and row.get("as_of")) else ""
             if show_px:
                 pfx = "$" if k == "crude" else ""
                 row["display"] = f"{label} {pfx}{row['price']:.2f} ({chg_txt})"
             else:
-                row["display"] = f"{label} {chg_txt}"
+                row["display"] = f"{label} {chg_txt}{as_of_sfx}"
         else:
             row["display"] = f"{label} n/a"
         out[k] = row
 
     # No reliable unauthenticated free JSON feed for GIFT Nifty; keep honest n/a unless sourced cleanly
-    out["gift_nifty"] = {"label": "GIFT Nifty", "price": None, "prev": None, "chg": None, "display": "GIFT Nifty n/a", "ok": False}
+    out["gift_nifty"] = {"label": "GIFT Nifty", "price": None, "prev": None, "chg": None, "as_of": None, "display": "GIFT Nifty n/a", "ok": False}
     out["summary_line"] = " | ".join(out[k]["display"] for k in ("sp500", "nasdaq", "crude", "usdinr", "gift_nifty"))
     out["ok_any"] = ok_any
     if ok_any:

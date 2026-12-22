@@ -950,15 +950,22 @@ def _brokerage_news(self, ttl=900):
 
 def _fetch_yahoo_quote(ticker, label):
     """Fetch latest price, daily change, and as-of date from Yahoo Finance chart API; returns n/a dict on failure/stale."""
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{requests.utils.quote(ticker)}?range=5d&interval=1d"
+    q_sym = requests.utils.quote(ticker)
     na = {"label": label, "price": None, "prev": None, "chg": None, "as_of": None, "display": f"{label} n/a", "ok": False}
     try:
-        try:
-            r = requests.get(url, headers={"User-Agent": UA}, timeout=8)
-        except requests.exceptions.ProxyError:
-            r = requests.get(url, headers={"User-Agent": UA}, timeout=8, proxies={"http": None, "https": None})
-        r.raise_for_status()
-        res = (r.json().get("chart") or {}).get("result") or []
+        res = []
+        for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            url = f"https://{host}/v8/finance/chart/{q_sym}?range=5d&interval=1d"
+            try:
+                r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+            except requests.exceptions.ProxyError:
+                r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8, proxies={"http": None, "https": None})
+            if r.status_code == 429:
+                continue
+            r.raise_for_status()
+            res = (r.json().get("chart") or {}).get("result") or []
+            if res:
+                break
         if not res:
             return na
         meta = res[0].get("meta") or {}

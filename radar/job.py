@@ -57,6 +57,116 @@ SLOT_LABEL = {
 }
 
 
+def session_for(now_dt: dt.datetime, holidays=None):
+    """Return `(session_date, prev_trading_day)` for a timestamp `now_dt`."""
+    hol = set(holidays or ())
+    d = now_dt.date()
+    t = now_dt.time()
+
+    def _next_td(x):
+        x = x + dt.timedelta(days=1)
+        while x.weekday() >= 5 or x in hol:
+            x += dt.timedelta(days=1)
+        return x
+
+    def _prev_td(x):
+        x = x - dt.timedelta(days=1)
+        while x.weekday() >= 5 or x in hol:
+            x -= dt.timedelta(days=1)
+        return x
+
+    if t >= dt.time(16, 0) or d.weekday() >= 5 or d in hol:
+        sess = _next_td(d)
+        prev_d = d if (d.weekday() < 5 and d not in hol) else _prev_td(sess)
+    else:
+        sess = d
+        prev_d = _prev_td(d)
+    return sess, prev_d
+
+
+def scheduled_slots_for_session(sess: dt.date, prev_d: dt.date, run_at=None):
+    """Ordered list of `(slot_name, label_time, sched_dt)` for trading session `sess`."""
+    raw = run_at if run_at is not None else os.getenv("DAILY_RUN_IST", "08:45,09:30,14:45,20:30")
+    times = sorted(tuple(map(int, t.strip().split(":"))) for t in raw.split(",") if t.strip())
+    rows = []
+    for hh, mm in times:
+        tm = dt.time(hh, mm)
+        sname = slot_for(tm)
+        if sname == "evening" and tm >= dt.time(16, 0):
+            sdt = dt.datetime.combine(prev_d, tm)
+        else:
+            sdt = dt.datetime.combine(sess, tm)
+        rows.append((sname, f"{hh:02d}:{mm:02d}", sdt))
+    rows.sort(key=lambda x: x[2])
+    return rows
+
+
+def load_slot_state(session_iso):
+    """Load persisted slot execution state for `session_iso`, migrating from `evening_picks.json` if needed."""
+    data = {"session": session_iso, "slots": {}}
+    if movers.SLOT_STATE_FILE.exists():
+        try:
+            obj = json.loads(movers.SLOT_STATE_FILE.read_text())
+            if obj.get("session") == session_iso and isinstance(obj.get("slots"), dict):
+                data = {"session": session_iso, "slots": dict(obj["slots"])}
+        except Exception:
+            pass
+    if "evening" not in data["slots"] and movers.EVENING_FILE.exists():
+        try:
+            ev = json.loads(movers.EVENING_FILE.read_text())
+            if ev.get("for_session") == session_iso:
+                data["slots"]["evening"] = {
+                    "status": "done",
+                    "ran_at": ev.get("generated_at") or "",
+                    "trigger": "existing evening_picks",
+                    "mode": "catchup" if ev.get("catch_up") else "auto",
+                }
+        except Exception:
+            pass
+    return data
+
+
+def record_slot_done(session_iso, slot_name, ran_at, trigger="", mode="auto"):
+    """Persist completion of `(session_iso, slot_name)` atomically on disk."""
+    if slot_name not in ("evening", "overnight", "confirm", "btst"):
+        return
+    st_obj = load_slot_state(session_iso)
+    st_obj["slots"][slot_name] = {
+        "status": "done",
+        "ran_at": ran_at,
+        "trigger": trigger,
+        "mode": mode,
+    }
+    A.atomic_write(movers.SLOT_STATE_FILE, json.dumps(st_obj, indent=2))
+
+
+def session_slots_status(now_dt: dt.datetime, holidays=None, run_at=None):
+    """Return UI/API summary of `(evening, overnight, confirm, btst)` statuses for current session."""
+    if now_dt.tzinfo is not None:
+        now_dt = now_dt.replace(tzinfo=None)
+    sess, prev_d = session_for(now_dt, holidays=holidays)
+    st_obj = load_slot_state(sess.isoformat())
+    slots_done = st_obj.get("slots") or {}
+    out = []
+    for sname, hhmm, sdt in scheduled_slots_for_session(sess, prev_d, run_at=run_at):
+        rec = slots_done.get(sname)
+        if rec and rec.get("status") == "done":
+            st_lbl = "done"
+        elif now_dt >= sdt:
+            st_lbl = "missed"
+        else:
+            st_lbl = "pending"
+        out.append({
+            "slot": sname,
+            "time": hhmm,
+            "scheduled_at": sdt.strftime("%Y-%m-%d %H:%M"),
+            "status": st_lbl,
+            "ran_at": (rec or {}).get("ran_at"),
+            "mode": (rec or {}).get("mode"),
+        })
+    return {"session": sess.isoformat(), "slots": out}
+
+
 def load_oos_policy():
     """Fail-closed OOS policy loader: if data/backtest_oos.json is missing/corrupt, backtested engines stay DISABLED/WATCH-BIAS."""
     if not OOS_PATH.exists():
@@ -126,13 +236,16 @@ def _attach_engine_meta(picks, oos_stats, fo_bhav_today=None):
 
 
 class Job:
-    def __init__(self, progress=None, slot_override=None, late_run=False):
+    def __init__(self, progress=None, slot_override=None, late_run=False, catch_up=False, mark_slot_done=True, trigger_label=""):
         self.n = NSE(DATA / "cache")
         self.progress = progress or (lambda msg: print(msg, flush=True))
         self.now = now_ist()
         self.today = self.now.date()
         self.slot_override = slot_override
         self.late_run = bool(late_run)
+        self.catch_up = bool(catch_up)
+        self.mark_slot_done = bool(mark_slot_done)
+        self.trigger_label = trigger_label
         self.notes = []
         self.stocks = {}
         self.ind_of = {}
@@ -231,6 +344,7 @@ class Job:
         in_mkt = dt.time(9, 15) <= self.now.time() <= dt.time(15, 30) and self.now.weekday() < 5
         slot = self.slot_override or os.getenv("RADAR_SLOT") or slot_for(self.now.time())
         late_run = self.late_run or os.getenv("RADAR_LATE_RUN") == "1"
+        catch_up = self.catch_up or os.getenv("RADAR_CATCH_UP") == "1"
 
         self.progress("Loading F&O universe & industries")
         fo = self.n.fo_symbols()
@@ -410,7 +524,7 @@ class Job:
                 _attach_engine_meta(grp_rows, oos_stats, fo_bhav_today)
             _attach_engine_meta(scan_res["picks"], oos_stats, fo_bhav_today)
             self.notes.extend(scan_res.get("disagreements") or [])
-            target_session = self.next_trading_day(dt.date.fromisoformat(as_of_close) if as_of_close else self.today)
+            target_session, _ = session_for(self.now, self.holidays)
             cdiag = scan_res.get("catalyst_diag") or {}
             no_trade_reasons = {}
             for gk, gname in (("pre_results", "Pre-Results"), ("brokerage", "Brokerage"), ("catalyst", "Catalyst"), ("daily_momentum", "Daily Momentum")):
@@ -426,6 +540,7 @@ class Job:
                 "generated_at": self.now.strftime("%Y-%m-%d %H:%M IST"),
                 "as_of_close": as_of_close,
                 "for_session": target_session.isoformat(),
+                "catch_up": catch_up,
                 "by_group": scan_res["by_group"],
                 "picks": scan_res["picks"],
                 "no_trade_reasons": no_trade_reasons,
@@ -509,10 +624,17 @@ class Job:
                         sent = "neg"
                     elif ext.get("guidance") == "raised" and sent == "neutral":
                         sent = "pos"
-                    amt = None if (ext.get("amount_kind") == "rated_debt" or A.is_credit_rating_filing(desc, raw_txt)) else (
+                    raw_amt = None if (ext.get("amount_kind") == "rated_debt" or A.is_credit_rating_filing(desc, raw_txt)) else (
                         ext.get("amount_cr") if ext.get("amount_cr") is not None else A.amount_cr(raw_txt)
                     )
-                    is_prop = bool(ext.get("is_proposed")) or A.is_proposed_notice(desc, raw_txt)
+                    is_prop = bool(ext.get("is_proposed")) or (ext.get("amount_kind") == "penalty_proposed") or A.is_proposed_notice(desc, raw_txt)
+                    sanity = A.check_amount_sanity(
+                        raw_amt, mcap_cr, ann_rev_cr,
+                        amount_kind=ext.get("amount_kind"), timeline=ext.get("timeline"), is_proposed=is_prop,
+                    )
+                    if sanity["unverified"]:
+                        continue
+                    amt = sanity["amt"]
                     eff_amt = (amt * 0.25) if (amt and is_prop) else amt
                     mat = A.materiality(eff_amt, mcap_cr, ann_rev_cr)
                     if mat["tier"] not in ("medium", "high") and ext.get("guidance") not in ("raised", "cut") and kw not in A.GOVERNANCE and strength < 2:
@@ -684,20 +806,36 @@ class Job:
         for_session = (
             (prev_ev or {}).get("for_session") if slot in ("confirm", "overnight")
             else f"intraday {self.today.isoformat()}" if slot in ("intraday", "btst")
-            else self.next_trading_day(dt.date.fromisoformat(as_of_close) if as_of_close else self.today).isoformat()
+            else target_session.isoformat()
         )
         slot_label = f"Manual Intraday Scan {self.now:%H:%M}" if slot == "intraday" else SLOT_LABEL.get(slot, slot)
-        if late_run:
+        if catch_up:
+            slot_label = f"manual catch-up {self.now:%H:%M} · {slot_label}"
+        elif late_run:
             slot_label = f"late run {self.now:%H:%M} · {slot_label}"
         q_sources = sorted({q.get("source") for q in (live_quotes or {}).values() if q and q.get("source")})
         price_src = ",".join(q_sources) if q_sources else ("upstox" if self.n.upstox else "nse")
+
+        if self.mark_slot_done and slot in ("evening", "overnight", "confirm", "btst"):
+            sess_dt, _ = session_for(self.now, self.holidays)
+            mode_tag = "catchup" if catch_up else ("late" if late_run else "auto")
+            record_slot_done(
+                sess_dt.isoformat(), slot,
+                ran_at=self.now.strftime("%H:%M IST"),
+                trigger=self.trigger_label or slot_label,
+                mode=mode_tag,
+            )
+
+        slot_stat = session_slots_status(self.now, holidays=self.holidays)
 
         result = {
             "generated_at": self.now.strftime("%Y-%m-%d %H:%M IST"),
             "slot": slot,
             "slot_label": slot_label,
             "late_run": late_run,
+            "catch_up": catch_up,
             "evening_scan_missed": evening_scan_missed,
+            "session_slots": slot_stat,
             "paper_trade": os.getenv("PAPER_TRADE", "0") == "1",
             "cost_bps": float(os.getenv("FUTURES_COST_BPS", "15")),
             "risk_budget_rs": movers.risk_budget_rs(),
@@ -816,7 +954,9 @@ def _header_slot_and_date(r):
         "intraday": f"Intraday {time_part}".strip() if time_part else "Intraday",
     }
     hdr_slot = slot_map.get(slot, r.get("slot_label") or slot)
-    if r.get("late_run") and time_part:
+    if r.get("catch_up") and time_part:
+        hdr_slot = f"manual catch-up {time_part} ({hdr_slot})"
+    elif r.get("late_run") and time_part:
         hdr_slot = f"late run {time_part} ({hdr_slot})"
     return f"{hdr_slot} · {date_part}".strip(" ·")
 
@@ -950,15 +1090,25 @@ def telegram_text(r):
                     watch_bias.append(p)
 
         if plain_enter:
-            L.append(f"✅ <b>ENTER ({len(plain_enter)})</b>")
-            for p in plain_enter[:5]:
+            shown_e = plain_enter[:5]
+            omitted_e = [p["sym"] for p in plain_enter[5:]]
+            hdr_e = f"{len(plain_enter)}, showing {len(shown_e)}" if omitted_e else f"{len(plain_enter)}"
+            L.append(f"✅ <b>ENTER ({hdr_e})</b>")
+            for p in shown_e:
                 L.append(format_pick_line(p))
+            if omitted_e:
+                L.append(f"  … omitted ({len(omitted_e)}): {', '.join(esc(s) for s in omitted_e)}")
         if enter_watch:
             if not plain_enter:
                 L.append("⚠️ <b>No ENTER today — watch only</b>")
-            L.append(f"🟡 <b>ENTER-WATCH ({len(enter_watch)})</b>")
-            for p in enter_watch[:5]:
+            shown_w = enter_watch[:5]
+            omitted_w = [p["sym"] for p in enter_watch[5:]]
+            hdr_w = f"{len(enter_watch)}, showing {len(shown_w)}" if omitted_w else f"{len(enter_watch)}"
+            L.append(f"🟡 <b>ENTER-WATCH ({hdr_w})</b>")
+            for p in shown_w:
                 L.append(format_pick_line(p))
+            if omitted_w:
+                L.append(f"  … omitted ({len(omitted_w)}): {', '.join(esc(s) for s in omitted_w)}")
 
         # WATCH list: WATCH-BIAS + catalyst_watch, max 3 items (<=60 chars each), then +N more
         watch_items = []
@@ -1021,9 +1171,16 @@ def send_error_alert(trigger, exc):
         return [f"alert-error: {te.__class__.__name__}"]
 
 
-def main(send=False, progress=None, slot_override=None, late_run=False):
+def main(send=False, progress=None, slot_override=None, late_run=False, catch_up=False, mark_slot_done=True, trigger_label=""):
     try:
-        r = Job(progress, slot_override=slot_override, late_run=late_run).run()
+        r = Job(
+            progress,
+            slot_override=slot_override,
+            late_run=late_run,
+            catch_up=catch_up,
+            mark_slot_done=mark_slot_done,
+            trigger_label=trigger_label,
+        ).run()
     except Exception as e:
         if send:
             send_error_alert(slot_override or slot_for(now_ist().time()), e)

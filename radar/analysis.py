@@ -131,7 +131,8 @@ def amount_cr(text):
         "face value", "authorised capital", "authorized capital", "paid-up", "paid up",
         "issued capital", "share capital", "net worth", "networth", "annual turnover",
         "turnover of the company", "bank facilities", "credit facilities", "credit rating",
-        "rated ", "reaffirmed",
+        "rated ", "reaffirmed", "total deposits", "gross advances", "loan book",
+        "assets under management", "balance sheet size", "total business",
     )
     for m in AMOUNT.finditer(txt):
         num, unit = m.group(1), m.group(2)
@@ -156,6 +157,42 @@ def amount_cr(text):
             )
         best = max(best or 0, v)
     return best
+
+
+def check_amount_sanity(amt_cr, mcap_cr=None, annual_rev_cr=None, amount_kind=None, timeline=None, is_proposed=False):
+    """Reject implausible extracted rupee amounts (>20% mcap OR >100% annual revenue),
+    unless `is_proposed` is False AND `amount_kind` is a multi-year capex/order book with an explicit timeline.
+    Returns dict with `amt` (None if rejected), `unverified` (bool), `raw_amt`, `pct_mcap`, `pct_rev`, `reason`.
+    """
+    if amt_cr is None or amt_cr <= 0:
+        return {"amt": None, "unverified": False, "raw_amt": amt_cr, "pct_mcap": None, "pct_rev": None, "reason": None}
+    pct_mcap = (amt_cr / mcap_cr) if (mcap_cr and mcap_cr > 0) else None
+    pct_rev = (amt_cr / annual_rev_cr) if (annual_rev_cr and annual_rev_cr > 0) else None
+
+    ak = (amount_kind or "").strip().lower()
+    tl = (timeline or "").strip().lower()
+    is_multiyear = (
+        not is_proposed
+        and ak in ("order", "capex", "order_book")
+        and bool(re.search(r"\b(\d+\s*(?:yr|yrs|year|years|month|months|qtr|quarter|quarters)|multi[-\s]?year|fy\d{2,4}\s*[-–to]+\s*fy\d{2,4})\b", tl))
+    )
+    over_mcap = pct_mcap is not None and pct_mcap > 0.20
+    over_rev = pct_rev is not None and pct_rev > 1.00
+    if not is_multiyear and (over_mcap or over_rev):
+        bits = []
+        if pct_mcap is not None:
+            bits.append(f"{pct_mcap * 100:.1f}% mcap")
+        if pct_rev is not None:
+            bits.append(f"{pct_rev * 100:.1f}% rev")
+        return {
+            "amt": None,
+            "unverified": True,
+            "raw_amt": amt_cr,
+            "pct_mcap": pct_mcap,
+            "pct_rev": pct_rev,
+            "reason": f"amt unverified (Rs.{inr(amt_cr, 0)}cr: {', '.join(bits)})",
+        }
+    return {"amt": amt_cr, "unverified": False, "raw_amt": amt_cr, "pct_mcap": pct_mcap, "pct_rev": pct_rev, "reason": None}
 
 
 def materiality(amt_cr, mcap_cr=None, annual_rev_cr=None):

@@ -678,13 +678,25 @@ def scan_universe(
                 continue
 
             if ext.get("amount_kind") == "rated_debt" or A.is_credit_rating_filing(desc, raw_txt):
-                amt = None
+                raw_amt = None
             elif ext and ext.get("amount_cr") is not None:
-                amt = ext.get("amount_cr")
+                raw_amt = ext.get("amount_cr")
             else:
-                amt = A.amount_cr(raw_txt)
+                raw_amt = A.amount_cr(raw_txt)
 
-            is_prop = bool(ext.get("is_proposed")) or A.is_proposed_notice(desc, raw_txt)
+            is_prop = (
+                bool(ext.get("is_proposed"))
+                or (ext.get("amount_kind") == "penalty_proposed")
+                or A.is_proposed_notice(desc, raw_txt)
+            )
+            sanity = A.check_amount_sanity(
+                raw_amt, mcap_cr, ann_rev_cr,
+                amount_kind=ext.get("amount_kind"),
+                timeline=ext.get("timeline"),
+                is_proposed=is_prop,
+            )
+            amt_unverified = sanity["unverified"]
+            amt = sanity["amt"]
             eff_amt = (amt * 0.25) if (amt and is_prop) else amt
             mat = A.materiality(eff_amt, mcap_cr, ann_rev_cr)
             guidance_ev = ext.get("guidance") in ("raised", "cut")
@@ -692,6 +704,10 @@ def scan_universe(
             sev_op_ev = kw in _SEVERE_OPERATIONAL_KWS
 
             if not (guidance_ev or gov_ev or sev_op_ev):
+                if amt_unverified:
+                    cat_diag["amount_missing"] += 1
+                    avoid.append({"sym": s, "name": name, "reason": f"{sanity['reason']} ({desc})"})
+                    continue
                 if amt is None:
                     cat_diag["amount_missing"] += 1
                     avoid.append({"sym": s, "name": name, "reason": f"amount missing ({desc})"})
@@ -712,20 +728,24 @@ def scan_universe(
                 avoid.append({"sym": s, "name": name, "reason": f"catalyst already priced ({A.pct(r5, 1)} 5d)"})
                 continue
 
-            sc = 45.0 + strength * 6.0
-            if mat["tier"] == "high":
-                sc += 22.0
-            elif mat["tier"] == "medium":
-                sc += 14.0
-            if guidance_ev:
-                sc += 15.0
-            if gov_ev or sev_op_ev:
-                sc += 15.0
             if is_prop:
-                sc -= 8.0
+                # Strict proposed/show-cause handling: probability-weighted strength & never scored like confirmed deal size
+                sc = 45.0 + min(strength, 1) * 6.0 + (12.0 if mat["tier"] in ("medium", "high") else 0.0) - 10.0
+            else:
+                sc = 45.0 + strength * 6.0
+                if mat["tier"] == "high":
+                    sc += 22.0
+                elif mat["tier"] == "medium":
+                    sc += 14.0
+                if guidance_ev:
+                    sc += 15.0
+                if gov_ev or sev_op_ev:
+                    sc += 15.0
 
             mat_bits = []
-            if amt:
+            if amt_unverified:
+                mat_bits.append("amt unverified")
+            elif amt:
                 mat_bits.append(f"Rs.{A.inr(amt, 0)}cr" + (" proposed" if is_prop else ""))
             if mat.get("pct_mcap") is not None:
                 mat_bits.append(f"{mat['pct_mcap'] * 100:.2f}% mcap")
@@ -733,13 +753,15 @@ def scan_universe(
                 mat_bits.append(f"{mat['pct_rev'] * 100:.2f}% rev")
             mat_txt = f" ({', '.join(mat_bits)})" if mat_bits else ""
             cat_txt = (ext.get("summary") or f"{desc} [{kw}]") + ("" if ext.get("summary") and "Rs." in ext.get("summary", "") else mat_txt)
-            cat_cands.append((sc, direction, cat_txt, w, mat, amt, is_prop))
+            if amt_unverified and "amt unverified" not in cat_txt:
+                cat_txt += " [amt unverified]"
+            cat_cands.append((sc, direction, cat_txt, w, mat, amt, is_prop, amt_unverified))
 
         if cat_cands:
             cat_cands.sort(reverse=True)
-            sc, direction, cat_txt, w, mat, amt, is_prop = cat_cands[0]
+            sc, direction, cat_txt, w, mat, amt, is_prop, amt_unverified = cat_cands[0]
             thr = cat_pol.get("score_threshold", 65.0)
-            if cat_pol.get("enabled", False) and sc >= thr:
+            if cat_pol.get("enabled", False) and sc >= thr and not is_prop and not amt_unverified:
                 cat_diag["passed_enter_threshold"] += 1
                 inv_txt = "Gap fails or close < stop" if direction == "LONG" else "Gap reverses or close > stop"
                 pk = _mk_pick(
@@ -747,8 +769,9 @@ def scan_universe(
                     HORIZON["overnight_catalyst"], inv_txt,
                     "Hold opening gap & open/VWAP with >=1.1x vol pace or OI confirm",
                     {"filed_at": w.isoformat(), "amt_cr": amt, "is_proposed": is_prop,
-                     "mat_tier": mat.get("tier"), "pct_mcap": mat.get("pct_mcap"),
-                     "pct_rev": mat.get("pct_rev"), "r1": t["r1"], "r5": t["r5"], "atr_pct": t["atr_pct"]},
+                     "amt_unverified": amt_unverified, "mat_tier": mat.get("tier"),
+                     "pct_mcap": mat.get("pct_mcap"), "pct_rev": mat.get("pct_rev"),
+                     "r1": t["r1"], "r5": t["r5"], "atr_pct": t["atr_pct"]},
                     lot_size=lot_size,
                 )
                 if pk:
@@ -757,7 +780,8 @@ def scan_universe(
                 cat_diag["watch_candidates"] += 1
                 catalyst_watch.append({
                     "sym": s, "name": name, "direction": direction, "score": round(sc, 1),
-                    "amt_cr": amt, "pct_mcap": mat.get("pct_mcap"), "pct_rev": mat.get("pct_rev"),
+                    "amt_cr": amt, "amt_unverified": amt_unverified,
+                    "pct_mcap": mat.get("pct_mcap"), "pct_rev": mat.get("pct_rev"),
                     "catalyst": cat_txt, "filed_at": w.isoformat(),
                 })
 

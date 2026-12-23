@@ -182,7 +182,7 @@ class OvernightSlotTests(unittest.TestCase):
                     "symbol": "BPCL",
                     "an_dt": "21-Dec-2026 08:10:00",
                     "desc": "Contract / Order",
-                    "attchmntText": "Company bags major export order worth Rs 2500 crore",
+                    "attchmntText": "Company bags major export order worth Rs 1500 crore",
                 },
             ]
             # Seed one closed ENTER row so we confirm overnight logging doesn't alter main ENTER cumulative stats

@@ -207,7 +207,7 @@ EXTRACT_PROMPT = (
     "Return ONLY a JSON list of objects with keys:\n"
     '{"id": str, "event_type": "order"|"regulatory"|"rating"|"guidance"|"mna"|"litigation"|"governance"|"corporate"|"other", '
     '"direction": "positive"|"negative"|"neutral", "amount_cr": number|null, '
-    '"amount_kind": "order"|"deal"|"penalty_imposed"|"penalty_proposed"|"rated_debt"|"other"|"none", '
+    '"amount_kind": "order"|"capex"|"order_book"|"deal"|"penalty_imposed"|"penalty_proposed"|"rated_debt"|"other"|"none", '
     '"is_proposed": true|false, "timeline": str|null, "counterparty": str|null, '
     '"guidance": "raised"|"cut"|"maintained"|"none", "material": true|false, '
     '"summary": "<=20 words plain English fact"}.\n\n'
@@ -215,7 +215,7 @@ EXTRACT_PROMPT = (
 
 _EVENT_TYPES = {"order", "regulatory", "rating", "guidance", "mna", "litigation", "governance", "corporate", "other"}
 _GUIDANCE_VALS = {"raised", "cut", "maintained", "none"}
-_AMT_KINDS = {"order", "deal", "penalty_imposed", "penalty_proposed", "rated_debt", "other", "none"}
+_AMT_KINDS = {"order", "capex", "order_book", "deal", "penalty_imposed", "penalty_proposed", "rated_debt", "other", "none"}
 
 
 def _amount_in_src(val, src):

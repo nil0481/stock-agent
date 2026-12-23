@@ -20,20 +20,24 @@ class ReliabilityAndFallbackTests(unittest.TestCase):
     def test_missed_slot_late_run_detection_within_2_hours(self):
         with tempfile.TemporaryDirectory() as tmp:
             rpath = Path(tmp) / "radar.json"
+            ss_path = Path(tmp) / "slot_state.json"
+            ev_path = Path(tmp) / "evening_picks.json"
             run_at = "08:45,09:30,14:45,20:30"
 
-            # Server starts at 21:40 (70m after 20:30) and radar.json does not exist -> catches up 20:30
-            now1 = dt.datetime(2026, 12, 22, 21, 40, tzinfo=server.IST)
-            m1 = server.find_late_missed_slot(now1, run_at=run_at, radar_path=rpath)
-            self.assertEqual(m1, dt.datetime(2026, 12, 22, 20, 30, tzinfo=server.IST))
+            with patch.object(movers, "SLOT_STATE_FILE", ss_path), \
+                 patch.object(movers, "EVENING_FILE", ev_path):
+                # Server starts at 21:40 (70m after 20:30) and radar.json does not exist -> catches up 20:30
+                now1 = dt.datetime(2026, 12, 22, 21, 40, tzinfo=server.IST)
+                m1 = server.find_late_missed_slot(now1, run_at=run_at, radar_path=rpath)
+                self.assertEqual(m1, dt.datetime(2026, 12, 22, 20, 30, tzinfo=server.IST))
 
-            # Server starts > 2 hours late (22:45) -> does not catch up
-            now2 = dt.datetime(2026, 12, 22, 22, 45, tzinfo=server.IST)
-            self.assertIsNone(server.find_late_missed_slot(now2, run_at=run_at, radar_path=rpath))
+                # Server starts > 2 hours late (22:45) -> does not catch up
+                now2 = dt.datetime(2026, 12, 22, 22, 45, tzinfo=server.IST)
+                self.assertIsNone(server.find_late_missed_slot(now2, run_at=run_at, radar_path=rpath))
 
-            # If radar.json already ran at 20:31 >= 20:30 -> does not duplicate
-            rpath.write_text(json.dumps({"generated_at": "2026-12-22 20:31 IST"}))
-            self.assertIsNone(server.find_late_missed_slot(now1, run_at=run_at, radar_path=rpath))
+                # If radar.json already ran at 20:31 >= 20:30 -> does not duplicate
+                rpath.write_text(json.dumps({"generated_at": "2026-12-22 20:31 IST"}))
+                self.assertIsNone(server.find_late_missed_slot(now1, run_at=run_at, radar_path=rpath))
 
             # Header formats late run cleanly
             txt = job.telegram_text({

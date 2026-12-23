@@ -13,6 +13,7 @@ from nse import parse_date
 TRACK = Path(__file__).resolve().parent.parent / "data" / "track.json"
 TRACK_META = Path(__file__).resolve().parent.parent / "data" / "track_meta.json"
 EVENING_FILE = Path(__file__).resolve().parent.parent / "data" / "evening_picks.json"
+SLOT_STATE_FILE = Path(__file__).resolve().parent.parent / "data" / "slot_state.json"
 STALE_MAX_SEC = 30 * 60
 MARGIN_PCT = 0.22
 

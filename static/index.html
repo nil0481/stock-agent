@@ -60,9 +60,14 @@ a{color:var(--accent)}
     <div>
       <h1>NSE F&amp;O Momentum Radar v3 <span class="chip" id="modeBadge">LIVE</span></h1>
       <div class="meta" id="meta">Loading…</div>
+      <div class="meta" id="slotStatus"></div>
     </div>
     <div style="text-align:right">
-      <button id="refresh">Refresh</button>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+        <button id="refresh">Refresh</button>
+        <button id="intradayNow" style="background:#475569">Intraday scan now</button>
+      </div>
+      <div class="note" style="margin-top:4px">Refresh runs any missed scheduled scan, else intraday · Intraday scan now always runs event-day intraday</div>
       <div class="status" id="status"></div>
     </div>
   </header>
@@ -188,7 +193,8 @@ function render() {
   const CW = d.catalyst_watch || [];
   $("#catWatchWrap").style.display = CW.length ? "block" : "none";
   $("#catWatch").innerHTML = CW.length ? `<tr><th>Stock</th><th>Dir</th><th class="num">Score</th><th class="num">Amt (cr)</th><th class="num">% Mcap</th><th class="num">% Rev</th><th>Catalyst</th></tr>` +
-    CW.map(w => `<tr><td><b>${esc(w.sym)}</b></td><td>${dirBadge(w.direction)}</td><td class="num">${w.score}</td><td class="num">${w.amt_cr != null ? inr(w.amt_cr, 1) : "n/a"}</td><td class="num">${w.pct_mcap != null ? (w.pct_mcap*100).toFixed(2)+"%" : "n/a"}</td><td class="num">${w.pct_rev != null ? (w.pct_rev*100).toFixed(2)+"%" : "n/a"}</td><td class="wrap">${esc(w.catalyst)}</td></tr>`).join("") : "";
+    CW.map(w => `<tr><td><b>${esc(w.sym)}</b></td><td>${dirBadge(w.direction)}</td><td class="num">${w.score}</td><td class="num">${w.amt_unverified ? badge("amt unverified", "sell") : (w.amt_cr != null ? inr(w.amt_cr, 1) : "n/a")}</td><td class="num">${w.pct_mcap != null ? (w.pct_mcap*100).toFixed(2)+"%" : "n/a"}</td><td class="num">${w.pct_rev != null ? (w.pct_rev*100).toFixed(2)+"%" : "n/a"}</td><td class="wrap">${esc(w.catalyst)}</td></tr>`).join("") : "";
+  if (d.session_slots) renderSlotStatus(d.session_slots);
 
   const WD = d.wait_drop || [];
   $("#waitDropWrap").style.display = WD.length ? "block" : "none";
@@ -241,6 +247,16 @@ function render() {
   $("#themes").innerHTML = TH.length ? TH.map(t => `<div class="card"><h3>${t.side==="up"?"⬆":"⬇"} ${esc(t.industry)}</h3><span class="chip">${esc(t.time)}</span><ul>${t.movers.map(m => `<li>${esc(m.name)} ${pct(m.chg, 1)}</li>`).join("")}</ul></div>`).join("") : `<div class="empty">No live sector cluster right now.</div>`;
 }
 
+function renderSlotStatus(ss) {
+  if (!ss || !ss.slots) return;
+  const chips = ss.slots.map(x => {
+    const cls = x.status === "done" ? "buy" : x.status === "missed" ? "sell" : "none";
+    const info = x.status === "done" ? `done ${x.ran_at || ""}` : x.status;
+    return `${badge(`${x.time} ${x.slot}: ${info}`, cls)}`;
+  }).join(" ");
+  $("#slotStatus").innerHTML = `Session <b>${esc(ss.session || "")}</b>: ${chips}`;
+}
+
 async function loadLogs() {
   try {
     const r = await (await fetch("/api/logs")).json();
@@ -254,6 +270,8 @@ async function poll() {
   try {
     const s = await (await fetch("/api/status")).json();
     $("#refresh").disabled = s.running;
+    $("#intradayNow").disabled = s.running;
+    if (s.session_slots) renderSlotStatus(s.session_slots);
     $("#status").innerHTML = s.running ? `Refreshing: ${esc(s.message)}` : s.error ? `<span class="err">${esc(s.error)}</span>` : `${s.telegram ? `Telegram: ${esc(s.telegram)} · ` : ""}Next scheduled: ${esc(s.next_auto || "20:30 IST")}`;
     if ($("#logBox").open) loadLogs();
     if (!s.running && poll.wasRunning) load();
@@ -263,7 +281,8 @@ async function poll() {
 }
 
 $("#logBox").ontoggle = () => { if ($("#logBox").open) loadLogs(); };
-$("#refresh").onclick = async () => { $("#refresh").disabled = true; await fetch("/api/refresh", {method: "POST"}); poll.wasRunning = true; poll(); };
+$("#refresh").onclick = async () => { $("#refresh").disabled = true; $("#intradayNow").disabled = true; await fetch("/api/refresh", {method: "POST"}); poll.wasRunning = true; poll(); };
+$("#intradayNow").onclick = async () => { $("#refresh").disabled = true; $("#intradayNow").disabled = true; await fetch("/api/intraday", {method: "POST"}); poll.wasRunning = true; poll(); };
 load(); poll();
 </script>
 </body>

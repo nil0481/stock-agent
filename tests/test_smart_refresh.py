@@ -252,6 +252,109 @@ class SmartRefreshAndSanityTests(unittest.TestCase):
         for s in ["SYM1", "SYM2", "SYM3", "SYM4", "SYM5", "KARURVYSYA"]:
             self.assertIn(s, txt)
 
+    def test_pre_v32_late_run_evening_picks_found_by_next_morning_overnight_and_confirm(self):
+        """Regression test for 23 Dec 21:24 late-run bug:
+        Pre-v3.2 evening scan saved `generated_at='2026-12-23 21:24 IST'`, `as_of_close='2026-12-22'`,
+        `for_session='2026-12-23'` with picks. Next morning 24 Dec 08:45 overnight & 09:30 confirm must
+        recognize those evening picks (not emit EVENING SCAN MISSED) and confirm them normally.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ev_path = tdir / "evening_picks.json"
+            ss_path = tdir / "slot_state.json"
+            out_path = tdir / "radar.json"
+            trk_path = tdir / "track.json"
+            ts_path = tdir / "track_meta.json"
+            oos_path = tdir / "oos.json"
+            oos_path.write_text(json.dumps({
+                "policy": {"brokerage_action": {"enabled": True, "status": "UNVALIDATED", "score_threshold": 55.0}},
+                "engines": {},
+            }))
+
+            # Simulate exact pre-v3.2 late-run evening_picks.json (lagged as_of_close -> lagged for_session)
+            ev_payload = {
+                "generated_at": "2026-12-23 21:24 IST",
+                "as_of_close": "2026-12-22",
+                "for_session": "2026-12-23",
+                "by_group": {
+                    "pre_results": [],
+                    "brokerage": [
+                        {
+                            "sym": "INFY", "name": "Infosys Ltd", "industry": "IT",
+                            "direction": "LONG", "engine": "brokerage_action", "group": "brokerage",
+                            "score": 78.0, "catalyst": "Nomura upgrade", "entry": 500.0,
+                            "entry_zone": [498.0, 502.0], "stop": 490.0, "target": 520.0,
+                            "horizon": 3, "lot_size": 400,
+                        },
+                        {
+                            "sym": "TCS", "name": "TCS Ltd", "industry": "IT",
+                            "direction": "SHORT", "engine": "brokerage_action", "group": "brokerage",
+                            "score": 68.0, "catalyst": "Citi downgrade", "entry": 500.0,
+                            "entry_zone": [498.0, 502.0], "stop": 510.0, "target": 480.0,
+                            "horizon": 3, "lot_size": 175,
+                        },
+                    ],
+                    "catalyst": [],
+                    "daily_momentum": [],
+                },
+                "picks": [
+                    {
+                        "sym": "INFY", "name": "Infosys Ltd", "industry": "IT",
+                        "direction": "LONG", "engine": "brokerage_action", "group": "brokerage",
+                        "score": 78.0, "catalyst": "Nomura upgrade", "entry": 500.0,
+                        "entry_zone": [498.0, 502.0], "stop": 490.0, "target": 520.0,
+                        "horizon": 3, "lot_size": 400,
+                    },
+                ],
+                "avoid": [],
+            }
+            ev_path.write_text(json.dumps(ev_payload))
+
+            fnse = _mock_nse()
+            fnse.fetch_live_quotes.return_value = (
+                {
+                    "INFY": {"last": 505.0, "open": 501.0, "prev": 500.0, "vwap": 502.0, "vol": 400000, "fetched_at": 9999999999.0, "time": "24-Dec-2026 09:30:00", "source": "nse"},
+                },
+                [],
+            )
+            fnse.live_oi_spurts.return_value = {"time": "24-Dec-2026 09:30:00", "data": {"INFY": {"doi": 0.04}}}
+            now_0845 = dt.datetime(2026, 12, 24, 8, 45)
+            now_0930 = dt.datetime(2026, 12, 24, 9, 30)
+
+            with patch.object(movers, "EVENING_FILE", ev_path), \
+                 patch.object(movers, "SLOT_STATE_FILE", ss_path), \
+                 patch.object(movers, "TRACK", trk_path), \
+                 patch.object(movers, "TRACK_META", ts_path), \
+                 patch.object(job, "OUT", out_path), \
+                 patch.object(job, "OOS_PATH", oos_path), \
+                 patch("llm.enabled", return_value=False), \
+                 patch.dict(os.environ, {"RADAR_SLOT": "", "RADAR_ONLY": ""}, clear=False):
+                # 1) Slot state migration recognizes 2026-12-23 21:24 IST as 2026-12-24 evening slot
+                st0 = job.load_slot_state("2026-12-24")
+                self.assertEqual(st0["slots"]["evening"]["status"], "done")
+
+                # 2) 08:45 Overnight on 24 Dec finds both picks & renders KEEP/WATCH (no EVENING SCAN MISSED)
+                with patch.object(job, "now_ist", return_value=now_0845):
+                    j_ov = job.Job(slot_override="overnight")
+                    j_ov.n = fnse
+                    res_ov = j_ov.run()
+                self.assertFalse(res_ov["evening_scan_missed"])
+                self.assertEqual(len(res_ov["overnight_decisions"]), 2)
+                msg_ov = job.telegram_text(res_ov)
+                self.assertNotIn("EVENING SCAN MISSED", msg_ov)
+                self.assertIn("KEEP INFY LONG", msg_ov)
+
+                # 3) 09:30 Confirm on 24 Dec finds INFY (KEEP) and confirms it, while TCS stays WAIT
+                with patch.object(job, "now_ist", return_value=now_0930), \
+                     patch("movers.time.time", return_value=9999999999.0):
+                    j_cf = job.Job(slot_override="confirm")
+                    j_cf.n = fnse
+                    res_cf = j_cf.run()
+                self.assertFalse(res_cf["evening_scan_missed"])
+                self.assertFalse(res_cf["no_picks_to_confirm"])
+                by_s = {r["sym"]: r for r in res_cf["confirmations"]}
+                self.assertEqual(by_s["INFY"]["action"], "ENTER")
+
 
 if __name__ == "__main__":
     unittest.main()

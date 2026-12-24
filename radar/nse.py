@@ -398,7 +398,7 @@ class NSE:
         url = (BASE + "/api/historicalOR/generateSecurityWiseHistoricalData"
                f"?from={start:%d-%m-%Y}&to={end:%d-%m-%Y}&symbol={requests.utils.quote(symbol)}"
                "&type=priceVolumeDeliverable&series=ALL")
-        ttl = FOREVER if end < today - dt.timedelta(days=3) else 16 * 3600
+        ttl = FOREVER if end < today - dt.timedelta(days=3) else 4 * 3600
         data = self.get_json(url, ttl)
         return data.get("data", []) if isinstance(data, dict) else []
 

@@ -101,7 +101,34 @@ def scheduled_slots_for_session(sess: dt.date, prev_d: dt.date, run_at=None):
     return rows
 
 
-def load_slot_state(session_iso):
+def _parse_generated_at(txt):
+    s = (txt or "").replace(" IST", "").strip()
+    if not s:
+        return None
+    try:
+        return dt.datetime.strptime(s, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+
+
+def _evening_matches_session(ev, session_iso, prev_close_iso=None, holidays=None):
+    """True if `evening_picks.json` belongs to `session_iso`, including pre-v3.2 late runs
+    whose `as_of_close` lagged by 1 day so `for_session` was off while `generated_at` was post-16:00."""
+    if not ev:
+        return False
+    if ev.get("for_session") == session_iso:
+        return True
+    if prev_close_iso and ev.get("as_of_close") == prev_close_iso:
+        return True
+    gdt = _parse_generated_at(ev.get("generated_at"))
+    if gdt is not None:
+        gsess, _ = session_for(gdt, holidays=holidays)
+        if gsess.isoformat() == session_iso:
+            return True
+    return False
+
+
+def load_slot_state(session_iso, holidays=None):
     """Load persisted slot execution state for `session_iso`, migrating from `evening_picks.json` if needed."""
     data = {"session": session_iso, "slots": {}}
     if movers.SLOT_STATE_FILE.exists():
@@ -114,7 +141,9 @@ def load_slot_state(session_iso):
     if "evening" not in data["slots"] and movers.EVENING_FILE.exists():
         try:
             ev = json.loads(movers.EVENING_FILE.read_text())
-            if ev.get("for_session") == session_iso:
+            sess_d = dt.date.fromisoformat(session_iso)
+            _, prev_d = session_for(dt.datetime.combine(sess_d, dt.time(9, 0)), holidays=holidays)
+            if _evening_matches_session(ev, session_iso, prev_close_iso=prev_d.isoformat(), holidays=holidays):
                 data["slots"]["evening"] = {
                     "status": "done",
                     "ran_at": ev.get("generated_at") or "",
@@ -490,11 +519,8 @@ class Job:
         no_picks_to_update = False
 
         expected_prev_close = self.prev_trading_day(self.today).isoformat()
-        ev_valid_for_today = bool(
-            prev_ev and (
-                prev_ev.get("for_session") == self.today.isoformat()
-                or prev_ev.get("as_of_close") == expected_prev_close
-            )
+        ev_valid_for_today = _evening_matches_session(
+            prev_ev, self.today.isoformat(), prev_close_iso=expected_prev_close, holidays=self.holidays
         )
         evening_scan_missed = bool(slot in ("overnight", "confirm") and not ev_valid_for_today)
 
@@ -1043,11 +1069,7 @@ def telegram_text(r):
     if slot == "overnight":
         L.append(f"🌍 Global: {esc(_compact_global_line(r.get('global_overnight')))}")
         ov_rows = r.get("overnight_decisions") or []
-        if r.get("evening_scan_missed"):
-            L.append("⚠️ EVENING SCAN MISSED — NO PICKS TO UPDATE")
-        elif r.get("no_picks_to_update") or not ov_rows:
-            L.append("ℹ️ NO PICKS TO UPDATE (20:30 ran: NO TRADE)")
-        else:
+        if ov_rows:
             st_lbl = {"KEEP": "✅ KEEP", "DOWNGRADE-TO-WATCH": "⚠️ WATCH", "CANCEL": "❌ CANCEL"}
             for p in ov_rows:
                 st_txt = st_lbl.get(p.get("overnight_status"), esc(p.get("overnight_status")))
@@ -1059,6 +1081,10 @@ def telegram_text(r):
                 else:
                     base += f" — {esc(_trunc(p.get('overnight_reason', ''), 48))}"
                 L.append(base)
+        elif r.get("evening_scan_missed"):
+            L.append("⚠️ EVENING SCAN MISSED — NO PICKS TO UPDATE")
+        else:
+            L.append("ℹ️ NO PICKS TO UPDATE (20:30 ran: NO TRADE)")
         ncw = r.get("new_catalyst_watch") or []
         if ncw:
             w0 = ncw[0]

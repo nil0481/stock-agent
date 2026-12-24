@@ -274,12 +274,16 @@ class Upstox:
                 prev_c = c
         return out
 
-    def history(self, symbol, start: dt.date, end: dt.date = None, ttl=16 * 3600):
+    def history(self, symbol, start: dt.date, end: dt.date = None, ttl=4 * 3600):
         """Daily split-adjusted equity bars oldest-first with pc populated from prior bar's close."""
-        end = end or dt.date.today()
+        ist_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+        end = end or ist_now.date()
         fetch_from = start - dt.timedelta(days=10)
         ck = f"hist:{symbol}:{fetch_from.isoformat()}:{end.isoformat()}"
-        cached = self._cache_get(ck, ttl if end >= dt.date.today() - dt.timedelta(days=3) else FOREVER)
+        cached = self._cache_get(ck, ttl if end >= ist_now.date() - dt.timedelta(days=3) else FOREVER)
+        if cached is not None and end >= ist_now.date() and ist_now.time() >= dt.time(15, 45):
+            if not cached or str(cached[-1][0])[:10] < end.isoformat():
+                cached = None  # invalidate pre-close morning cache after market close
         if cached is None:
             eq_key = self.instruments()["eq"].get(symbol)
             if not eq_key:
@@ -291,12 +295,16 @@ class Upstox:
             self._cache_put(ck, cached)
         return self._candles_to_bars(cached, start.isoformat())
 
-    def nifty_history(self, start: dt.date, end: dt.date = None, ttl=16 * 3600):
+    def nifty_history(self, start: dt.date, end: dt.date = None, ttl=4 * 3600):
         """Daily Nifty 50 index bars oldest-first."""
-        end = end or dt.date.today()
+        ist_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+        end = end or ist_now.date()
         fetch_from = start - dt.timedelta(days=10)
         ck = f"nifty_hist:{fetch_from.isoformat()}:{end.isoformat()}"
-        cached = self._cache_get(ck, ttl if end >= dt.date.today() - dt.timedelta(days=3) else FOREVER)
+        cached = self._cache_get(ck, ttl if end >= ist_now.date() - dt.timedelta(days=3) else FOREVER)
+        if cached is not None and end >= ist_now.date() and ist_now.time() >= dt.time(15, 45):
+            if not cached or str(cached[-1][0])[:10] < end.isoformat():
+                cached = None  # invalidate pre-close morning cache after market close
         if cached is None:
             path = f"/historical-candle/{requests.utils.quote('NSE_INDEX|Nifty 50', safe='')}/day/{end:%Y-%m-%d}/{fetch_from:%Y-%m-%d}"
             data = self._get(path) or {}
